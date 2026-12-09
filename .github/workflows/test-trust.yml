@@ -5,6 +5,9 @@ permissions:
 jobs:
   publish:
     if: github.repository == 'ilimit-dev/agy-family' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: test-channel-publish
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

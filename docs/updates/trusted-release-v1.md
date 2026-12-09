@@ -29,9 +29,33 @@ PR2 提供安装前验证库。运行 `node --test test/trusted-release.test.mjs
 ## 测试发行交付和下载限制
 
 1. 将独立核实的基线公钥和根代次以 `{"root":"…","rootVersion":1,"builder":"…"}` 放入 fork Actions 变量 `AGY_TEST_PINS`。离线根签署的通道 JSON 放入 `AGY_TEST_TRUST_CHANNEL`。在 fork 的 main 手动运行 **Publish test trust**，它先校验完整历史和最高已发布水位，再通过 GitHub Contents API 的 blob SHA 条件写入专用分支 `test-channel-trust` 的 `trust.json`。此操作可发布续期、轮换或暂停。旧测试信封若缺少 retiredKeys 需核对历史退役记录并重新签发，禁止将未知历史视为空集。发布过程只需公开签名材料，不访问在线签名密钥、npm 或发行资产。客户端默认轮询此分支的独立 raw URL；可见延迟取决于轮询和 CDN 缓存，收到暂停即持久化。操作员应限制发布工作流和通道分支的写入权限。
-2. 在线 signer、builder 的 Ed25519 PKCS#8 DER 分别以 Base64 放入测试发布 secrets `AGY_TEST_SIGNER_PKCS8`、`AGY_TEST_BUILDER_PKCS8`，根私钥始终离线。Release 流程读取已经独立发布的通道，运行 `node scripts/build-test-release.mjs <新目录> <通道文件> [原交付目录]`。首次打包生成 artifact.tgz、归档用 release.json 和 event.json，并以清单摘要命名事件及签名材料。控制面采用 Actions 摘要中列出的 `event-<hex>.json`。如 npm 首次发布失败，先独立发布续期 trust，重跑同一版本。重试在一次性数据库里按原签发时刻鉴别原始交付，再于当前时刻校验独立通道、发布水位和新签名。首次与后续每次发行都须在上传前调用 `scripts/reserve-test-release.mjs`，从 test-channel-trust 分支读取通道级 release-watermark.json，按 blob SHA 条件提交已验证的 keyVersion、trustEpoch、sequence、releaseDigest。两个发布者抢同一水位时冲突方终止；上传或 npm 失败保留已占水位。相同代次仅允许更高序号或同序号同摘要。已有归档但缺少水位时阻止重试，需从可信发布记录恢复最高水位。原成品及 builder 证明复用，新清单和事件以新摘要追加，npm 发布相同 tgz。归档核验只用于重签，不授权过期安装；需保留能认证原始交付的基线。
+2. 在线 signer、builder 的 Ed25519 PKCS#8 DER 分别以 Base64 放入测试发布 secrets `AGY_TEST_SIGNER_PKCS8`、`AGY_TEST_BUILDER_PKCS8`，根私钥始终离线。Release 流程读取已经独立发布的通道，运行 `node scripts/build-test-release.mjs <新目录> <通道文件> [原交付目录]`。首次打包生成 artifact.tgz、归档用 release.json 和 event.json，并以清单摘要命名事件及签名材料。控制面采用 Actions 摘要中列出的 `event-<hex>.json`。如 npm 首次发布失败，先独立发布续期 trust，重跑同一版本。重试在一次性数据库里按原签发时刻鉴别原始交付，再于当前时刻校验独立通道、发布水位和新签名。首次与后续每次发行都须在上传前调用 `scripts/reserve-test-release.mjs`，从 test-channel-trust 分支读取通道级 release-watermark.json，按 blob SHA 条件提交已验证的 keyVersion、trustEpoch、sequence、releaseDigest 及根签名正文的 trustDigest。两个发布者抢同一水位时冲突方终止；上传或 npm 失败保留已占水位。相同代次仅允许更高序号或同序号同摘要。已有归档但缺少水位时阻止重试，需从可信发布记录恢复最高水位。原成品及 builder 证明复用，新清单和事件以新摘要追加，npm 发布相同 tgz。归档核验只用于重签，不授权过期安装；需保留能认证原始交付的基线。
 3. 客户端从控制面领取事件，以可信预配置目录（以 / 结尾）调用 `downloadTestRelease(verifier, base, event)`。元数据下载最多 64 KiB。tarball 的清单长度必须为 1 到 16 MiB；超过上限时不发起成品请求。客户端检查 HTTP Content-Length，并逐块累计解码后的字节，即使响应省略长度或使用压缩，超过清单长度也会取消流。验签时再次核对实际字节数和摘要。
 4. 使用 `node --test test/trusted-release.test.mjs` 可复现交付。它在打包前配置独立客户端，运行与发布工作流相同的打包命令，用回环 HTTP 发布其原始文件，再由预配置客户端验签。固定向量 `test/fixtures/release-vector.json` 由 Python cryptography 的 Ed25519 与标准库独立生成，覆盖三个角色、错误签名域、有效 null 暂停与具有正确签名但不合法的空字符串；文件只含公开材料。
+
+## 发布与撤销的先后顺序
+
+Release 的发布作业与 Publish test trust 使用同一仓库级 Actions 并发组 `test-channel-publish`；测试在组外运行。独占写入从读取当前通道持续至 GitHub 资产和 npm 上传结束。根签名通道的所有写入必须经过该组，分支权限应禁止普通直接推送。占用水位时读取权威分支并逐字段比较完整通道，暂停、更换或过期即停止。每次资产写入及 npm 发布前再核对独立通道和当前预留水位。先完成的撤销会阻止旧发行；已经持锁的发行完成或停止后，排队的撤销才会提交。紧急时取消正在运行的发行并核查已上传的资产，随后确认撤销工作流完成。外部系统已经接收的字节无法撤回。
+
+资产按名称和 GitHub 提供的 SHA-256 对账。先检查所有同名资产，再按顺序补齐缺项：原 tarball、原清单、可由清单重建的原事件，以及按摘要命名的文件。全部匹配时继续 npm 步骤；同名内容不同、缺少远端摘要或资产状态异常时停止，保留已有文件。
+
+## 旧测试通道的一次性条件替换
+
+正常发布始终校验旧状态。只有旧版已签 trust 缺少 retiredKeys 时才适用以下人工迁移，仅限 owner fork 的测试通道。
+
+1. 暂停触发 Release 和 Publish test trust，禁用其定时或外部写入入口，待运行及排队任务全部结束。在迁移窗口仅保留一名授权写入者。记录 `test-channel-trust` 分支提交、`trust.json` 的原始字节、Contents API 返回的 **blob SHA**、当前发行水位，以及可信基线根和 builder 指纹。
+2. 在隔离环境，从独立固定的旧根与 builder 开始，使用对应旧协议的已审计验证器核对历次已发布信封和双签切根；历史文档按各自签发时刻验证，仅作为审计证据。逐次对照分支历史、离线根签发记录及撤销记录，登记每个离任在线公钥的 SPKI DER SHA-256，包括暂停前和普通换钥前的签名者。检查根、在线密钥代次及 epoch 无回退。证据有缺口、当前密钥在退役集中或根可信性存疑时停止迁移并走独立救援。
+3. 离线根重新签发更高 trustEpoch 的当前文档，保留原来的根、rootVersion、keyVersion、在线公钥或 null 暂停状态，填入排序且完整的 retiredKeys。核对新文档有效期。老式过渡信封也不满足新 schema 时，经可信基线分发渠道独立固定已核实的当前根及其代次；保留现有设备水位。记录旧 blob SHA、新文档 SHA-256、签发和审批证据。
+4. 在仅含可信公钥的干净 checkout 配置测试 pins，将候选通道设为 `AGY_TEST_TRUST_CHANNEL`，运行 `node scripts/publish-test-trust.mjs candidate.json` 验证候选完整签名链。此命令仅写本地候选文件。人工核对步骤 2–3 的新旧状态后，用预先记录的旧 blob SHA 在 Contents API 执行一次条件替换，提交消息包含旧 blob SHA 和审批记录标识。例如：
+
+   ```bash
+   gh api -X PUT repos/ilimit-dev/agy-family/contents/trust.json \
+     -f branch=test-channel-trust -f sha="$reviewed_old_blob_sha" \
+     -f message="chore: 迁移测试信任 $reviewed_old_blob_sha ($approval_ref)" \
+     -f "content=$(openssl base64 -A -in candidate.json)" --silent
+   ```
+
+5. 条件写冲突时终止，重新审计变化；禁止直接重取 SHA 后重试。成功后从分支回读实际字节与候选逐字节比较，用新基线和已有客户端状态分别刷新，核对同一 epoch、退役集、暂停状态以及原发行水位。归档提交和验证结果，再恢复正常工作流。此流程不删除旧文件、不初始化空水位，后续续期继续走正常的前态校验。
 
 ## 威胁边界与生产决策
 

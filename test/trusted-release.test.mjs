@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -10,7 +10,8 @@ import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { generateKeyPairSync } from 'node:crypto';
 import { TestReleaseVerifier, canonical, digest, downloadTestRelease, MAX_ARTIFACT_BYTES } from '../packages/cli/src/trusted-release.mjs';
-import { reserveTestRelease } from '../scripts/reserve-test-release.mjs';
+import { uploadMissingAssets } from '../scripts/upload-test-assets.mjs';
+import { assertUploadAuthorized, reserveTestRelease } from '../scripts/reserve-test-release.mjs';
 import { authority, envelope, testRelease } from './fixtures/test-release.mjs';
 
 const retiredId = key => digest(Buffer.from(key, 'base64'));
@@ -196,6 +197,11 @@ test('real release publisher hands off the exact tarball to a separately pinned 
       AGY_TEST_SIGNER_PKCS8:signer.secret, AGY_TEST_BUILDER_PKCS8:prior ? '' : builder.secret}});
   publishTrust(trust);
   build(bundle, now);
+  // Recover the original event exactly as the workflow does after an interrupted first upload.
+  const originalEventBytes = readFileSync(join(bundle,'event.json'));
+  rmSync(join(bundle,'event.json'));
+  execFileSync(process.execPath,['scripts/verify-test-bundle.mjs','--restore-event',bundle],{cwd:project});
+  assert.deepEqual(readFileSync(join(bundle,'event.json')),originalEventBytes);
   const expected = readFileSync(join(bundle,'artifact.tgz'));
   const event = JSON.parse(readFileSync(join(bundle,'event.json')));
   let served = bundle, artifactRequests = 0, puts = 0;
@@ -247,13 +253,18 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   assert.deepEqual(readFileSync(join(retry,'artifact.tgz')),expected);
   served = retry;
   assert.deepEqual(await verify(renewedEvent),expected);
+  // GitHub already has the complete immutable retry; npm must still be attempted.
+  const asset = join(retry,'artifact.tgz');
+  const present = [{name:'artifact.tgz',state:'uploaded',digest:digest(expected)}];
+  await uploadMissingAssets([asset],present,() => assert.fail('no missing asset'),() => assert.fail('duplicate asset upload'));
   await publishNpm(retry);
   assert.equal(puts,2);
 
   // All builds reuse the immutable first archive. Reservation reads the latest channel mark each time.
-  const watermark = await watermarkEndpoint(t);
+  const watermark = await watermarkEndpoint(t,() => JSON.parse(readFileSync(trustPath)));
   const reserve = (output, retry) => reserveTestRelease(output,watermark.url,'fixture',retry);
-  await reserve(bundle,false);
+  await assert.rejects(reserve(bundle,false), /trust changed/);
+  await reserve(retry,false);
   await reserve(retry,true);
   const late = join(dir,'late'), middle = join(dir,'middle'), newest = join(dir,'newest');
   build(late,later+300,bundle);
@@ -380,10 +391,11 @@ test('fresh and replacement baselines follow repeated rotations through expired 
   }
 });
 
-async function watermarkEndpoint(t) {
+async function watermarkEndpoint(t, trust) {
   // Model the Contents API's conditional create/update. Delay two reads to force a real CAS race.
   let blob, rendezvous, racing = false;
   const server = createServer(async (req,res) => {
+    if (req.url.startsWith('/trust.json?')) return res.end(JSON.stringify(trust()));
     if (req.method === 'GET') {
       const snapshot = blob;
       if (racing) {
@@ -411,7 +423,7 @@ test('release reservations fence a third clock between earlier retries and a con
   const f = context(t);
   const dir = mkdtempSync(join(tmpdir(), 'agy-watermark-'));
   t.after(() => rmSync(dir,{recursive:true,force:true}));
-  const endpoint = await watermarkEndpoint(t);
+  const endpoint = await watermarkEndpoint(t,() => ({current:f.trust}));
   async function run(sequence, hasArchive = true, changes = {}) {
     const release = manifest(f,{sequence,...changes});
     writeFileSync(join(dir,'release.json'), JSON.stringify({channel:{current:f.trust},manifest:release.manifest}));
@@ -428,4 +440,44 @@ test('release reservations fence a third clock between earlier retries and a con
   const results = await Promise.allSettled([run(302),run(303)]);
   assert.equal(results.filter(r => r.status === 'fulfilled').length,1);
   assert.match(results.find(r => r.status === 'rejected').reason.message,/409/);
+});
+
+test('a completed revocation fences both a stale build and an already reserved upload', async t => {
+  const f = context(t);
+  const dir = mkdtempSync(join(tmpdir(),'agy-upload-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const source = {rotations:[], current:f.trust};
+  let live = source, uploads = 0;
+  const api = await watermarkEndpoint(t,() => live);
+  const file = join(dir,'release.json');
+  writeFileSync(file,JSON.stringify({channel:source,manifest:f.release.manifest}));
+  const reserve = () => reserveTestRelease(dir,api.url,'fixture',false);
+  const upload = () => uploadMissingAssets([file],[],() => assertUploadAuthorized(dir,api.url,'fixture'),() => uploads++);
+  await reserve();
+  await upload();
+  assert.equal(uploads,1);
+  await reserve();
+  live = {rotations:[], current:envelope(f.root,'trust',{...f.trust.body,key:null,keyVersion:2,trustEpoch:2,
+    retiredKeys:[retiredId(f.online.pub)]})};
+  await assert.rejects(upload(), /trust changed/);
+  await assert.rejects(reserve().then(upload), /trust changed/);
+  assert.equal(uploads,1);
+});
+
+test('asset reconciliation validates all collisions first and uploads only missing files', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'agy-assets-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const files = ['artifact.tgz','release.json','event.json'].map(name => join(dir,name));
+  const assets = files.map(file => {
+    writeFileSync(file,file);
+    return {name:basename(file),digest:digest(readFileSync(file)),state:'uploaded'};
+  });
+  const uploaded = [];
+  const run = existing => uploadMissingAssets(files,existing,() => {},file => uploaded.push(file));
+  await run(assets);
+  assert.deepEqual(uploaded,[]);
+  await assert.rejects(run([{...assets[2],digest:assets[1].digest}]), /conflicts/);
+  assert.deepEqual(uploaded,[]);
+  await run([assets[1]]);
+  assert.deepEqual(uploaded,[files[0],files[2]]);
 });
