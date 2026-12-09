@@ -361,7 +361,10 @@ export async function scanLocalUsage({
   );
 
   for (const { source, dir, rootId = '' } of orderedRoots) {
-    if (sourceFilter !== 'all' && source !== sourceFilter) continue;
+    const hosted = isHostedUsageSource(source);
+    const selected = sourceFilter === 'all' || source === sourceFilter;
+    // Bound native-only scans still need hosted auth results to exclude known-bad inode aliases.
+    if (!selected && !(cleanExpected && hosted)) continue;
     let filenames = [];
     try {
       const files = readdirSync(dir, { withFileTypes: true });
@@ -374,13 +377,13 @@ export async function scanLocalUsage({
         if (source === 'orca' && names.has(file.name + '.migrating')) continue;
         filenames.push(file.name);
       }
-      readableRoots++;
+      if (selected) readableRoots++;
     } catch (err) {
       rootError(err, source);
       continue;
     }
 
-    if (cleanExpected && isHostedUsageSource(source)) {
+    if (cleanExpected && hosted) {
       const rootAuth = inspectHostedRootAuth(dir);
       const recordSkippedFileIds = () => {
         for (const file of filenames) {
@@ -404,10 +407,10 @@ export async function scanLocalUsage({
           recordSkippedFileIds();
           continue;
         }
-        verifiedHostedSources.add(source);
+        if (selected) verifiedHostedSources.add(source);
       } else if (trustHostedSources) {
         // Keychain-backed hosted store explicitly opted in by the user; filtered via account-ledger.
-        unverifiedHostedSources.add(source);
+        if (selected) unverifiedHostedSources.add(source);
       } else {
         // Unverified hosted store under bound mode: skip safely without stalling native coverage/odometer.
         if (filenames.length > 0) {
@@ -419,6 +422,7 @@ export async function scanLocalUsage({
       }
     }
 
+    if (!selected) continue;
     for (const file of filenames) {
       const fullPath = join(dir, file);
       let stat;
@@ -427,7 +431,7 @@ export async function scanLocalUsage({
         stat = statSync(fullPath);
         const biStat = statSync(fullPath, { bigint: true });
         fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
-        if (!isHostedUsageSource(source) && cleanExpected) {
+        if (!hosted && cleanExpected) {
           if (skippedHostedFileIds.has(fileId)) continue;
           const realFile = realpathSync.native(fullPath);
           const inferredFileHosted = inferHostedSourceFromRealPath(realFile);

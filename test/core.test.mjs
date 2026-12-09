@@ -2102,20 +2102,23 @@ test('trustHostedSources still excludes wrong-account and API-key inode aliases'
     name: 'fixture',
     readStepMetadata: (file) => [makeStepMetadata({ tsMs: Date.now(), input: file === nativeDb ? 1 : 100 })],
   };
-  const scan = await scanLocalUsage({
-    roots: [
-      { source: 't3code', dir: apiDir },
-      { source: 't3code', dir: otherDir },
-      { source: 'cli', dir: nativeDir },
-    ],
-    reader,
-    expectedEmailHash: expectedHash,
-    trustHostedSources: true,
-  });
-  assert.deepEqual(scan.entries.map((entry) => entry.source), ['cli']);
-  assert.equal(scan.entries.length, 1);
-  assert.equal(scan.odometer.dbFiles, 1);
-  assert.equal(scan.scannedDbs, 1);
+  for (const sourceFilter of ['all', 'cli']) {
+    const scan = await scanLocalUsage({
+      roots: [
+        { source: 't3code', dir: apiDir },
+        { source: 't3code', dir: otherDir },
+        { source: 'cli', dir: nativeDir },
+      ],
+      reader,
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+      sourceFilter,
+    });
+    assert.deepEqual(scan.entries.map((entry) => entry.source), ['cli']);
+    assert.equal(scan.entries.length, 1);
+    assert.equal(scan.odometer.dbFiles, 1);
+    assert.equal(scan.scannedDbs, 1);
+  }
 });
 
 test('Orca cross-volume fallback uses the Windows runtime user profile', (t) => {
