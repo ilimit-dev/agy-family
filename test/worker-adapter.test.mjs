@@ -1,61 +1,10 @@
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { createMockD1Binding } from './fixtures/d1.mjs';
 import test from 'node:test';
+import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { SERVER_VERSION } from '../packages/server-core/src/index.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
-
-// Realistic Cloudflare D1 binding shim backed by node:sqlite (including d1.batch() + query counters)
-function createMockD1Binding() {
-  const sqlite = new DatabaseSync(':memory:');
-  const stats = { ddlCount: 0, batchCalls: 0 };
-
-  return {
-    stats,
-    close: () => sqlite.close(),
-    prepare(sql) {
-      let bound = [];
-      const execRun = () => {
-        if (/^\s*CREATE\s+(TABLE|INDEX)/i.test(sql)) stats.ddlCount += 1;
-        const ps = sqlite.prepare(sql);
-        const info = bound.length > 0 ? ps.run(...bound) : ps.run();
-        return { success: true, meta: { changes: info.changes } };
-      };
-      const stmt = {
-        _execRun: execRun,
-        bind(...params) {
-          bound = params;
-          return stmt;
-        },
-        async all() {
-          const ps = sqlite.prepare(sql);
-          const results = bound.length > 0 ? ps.all(...bound) : ps.all();
-          return { results, success: true };
-        },
-        async first() {
-          const ps = sqlite.prepare(sql);
-          return (bound.length > 0 ? ps.get(...bound) : ps.get()) ?? null;
-        },
-        async run() {
-          return execRun();
-        },
-      };
-      return stmt;
-    },
-    async batch(stmts) {
-      stats.batchCalls += 1;
-      const out = [];
-      sqlite.exec('BEGIN IMMEDIATE');
-      try {
-        for (const s of stmts) out.push(s._execRun());
-        sqlite.exec('COMMIT');
-        return out;
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
-      }
-    },
-  };
-}
 
 test('Cloudflare Worker D1 adapter runs schema once per isolate, batches sync writes, and serves board identically', async () => {
   const mockD1 = createMockD1Binding();
@@ -185,3 +134,78 @@ test('Worker ticket consumption creates exactly one session per valid ticket und
   assert.equal((await redeem(expired.enterUrl)).status, 401);
   assert.equal((await d1.prepare('SELECT COUNT(*) AS n FROM web_sessions').first()).n, 1);
 });
+
+test('first homepage request fits the D1 Free budget on empty and already migrated databases', async (t) => {
+  const d1 = createMockD1Binding(50);
+  t.after(() => d1.close());
+  // Each wrapper is a fresh isolate cache key pointing to the same database.
+  for (const binding of [d1, { prepare: d1.prepare, batch: d1.batch }]) {
+    d1.stats.queries = 0;
+    const response = await workerEntry.fetch(new Request('https://board.test/'), { DB: binding });
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes('<html'));
+    assert.ok(d1.stats.queries <= 50);
+    t.diagnostic('cold homepage queries: ' + d1.stats.queries);
+  }
+});
+
+test('cold homepage upgrades a populated first-version D1 database within budget', async (t) => {
+  const d1 = createMockD1Binding(50);
+  t.after(() => d1.close());
+  const initial = readFileSync(new URL('../packages/worker/migrations/0001_init.sql', import.meta.url), 'utf8');
+  for (const sql of initial.split(';').filter((s) => s.trim())) await d1.prepare(sql).run();
+  await d1.prepare("INSERT INTO members(id,name,token_hash,created_at) VALUES ('old','Existing','hash',1)").run();
+  d1.stats.queries = 0;
+  const response = await workerEntry.fetch(new Request('https://board.test/'), { DB: d1 });
+  assert.equal(response.status, 200);
+  t.diagnostic('legacy cold homepage queries: ' + d1.stats.queries);
+  d1.stats.queries = 0;
+  const member = await d1.prepare("SELECT name,role,lock_mode FROM members WHERE id='old'").first();
+  assert.deepEqual({ ...member }, { name: 'Existing', role: 'member', lock_mode: 'auto' });
+});
+
+for (const runtime of ['budget fixture', ...(process.env.MINIFLARE_MODULE ? ['workerd D1'] : [])]) {
+  test(runtime + ' serves the first Bearer identity request on a populated 0001 database within 50 queries', async (t) => {
+    let d1;
+    if (runtime === 'workerd D1') {
+      const { Miniflare } = await import(process.env.MINIFLARE_MODULE);
+      const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'] });
+      t.after(() => mf.dispose());
+      d1 = await mf.getD1Database('DB');
+    } else {
+      d1 = createMockD1Binding();
+      t.after(() => d1.close());
+    }
+    const initial = readFileSync(new URL('../packages/worker/migrations/0001_init.sql', import.meta.url), 'utf8');
+    for (const sql of initial.split(';').filter((s) => s.trim())) await d1.prepare(sql).run();
+    const token = 'legacy-test-member';
+    await d1.prepare("INSERT INTO members(id,name,token_hash,created_at) VALUES ('old','Existing',?,1)")
+      .bind(await sha256Hex(token)).run();
+
+    // Count every statement the production adapter prepares, including each batch element.
+    let queries = 0;
+    const env = { AGY_FAMILY_ADMIN_KEY: 'test-admin', DB: {
+      prepare(sql) {
+        assert.ok(++queries <= 50, 'D1 Free query budget exceeded');
+        return d1.prepare(sql);
+      },
+      batch: (statements) => d1.batch(statements),
+    } };
+    const response = await workerEntry.fetch(new Request('https://board.test/api/auth/me', {
+      headers: { Authorization: 'Bearer ' + token },
+    }), env);
+    assert.equal(response.status, 200);
+    const identity = await response.json();
+    assert.equal(identity.authenticated, true);
+    assert.equal(identity.memberId, 'old');
+    t.diagnostic('legacy cold authenticated identity queries: ' + queries);
+
+    // A later control request on the same isolate must initialize and serve its own schema.
+    queries = 0;
+    const machine = await workerEntry.fetch(new Request('https://board.test/api/admin/machines/' + '0'.repeat(32), {
+      headers: { 'X-Admin-Key': env.AGY_FAMILY_ADMIN_KEY },
+    }), env);
+    assert.equal(machine.status, 200);
+    assert.deepEqual((await machine.json()).enrollments, []);
+  });
+}

@@ -1,10 +1,12 @@
 // Unified SQLite / Cloudflare D1 schema.
 // Identical SQL works on both Cloudflare D1 and Node.js built-in node:sqlite.
 
+import { UPDATE_SCHEMA } from './update-schema.mjs';
+
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
 
-export const SCHEMA_STATEMENTS = Object.freeze([
+const BUSINESS_SCHEMA = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -199,6 +201,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions (expires_at)`,
 ]);
 
+export const SCHEMA_STATEMENTS = Object.freeze([...UPDATE_SCHEMA, ...BUSINESS_SCHEMA]);
+
 export const DEFAULT_SETTINGS = Object.freeze({
   boardTitle: 'Antigravity 家庭组',
   defaultDailyCapUsd: 10,
@@ -225,37 +229,36 @@ export const DEFAULT_SETTINGS = Object.freeze({
   overQuotaAction: 'notify',
 });
 
-export async function ensureSchema(db) {
-  for (const sql of SCHEMA_STATEMENTS) {
-    await db.run(sql);
+export async function ensureSchema(db, { businessOnly = false } = {}) {
+  // Cold Worker requests share D1's query budget with the actual route. Only build
+  // missing objects; keep IF NOT EXISTS for concurrent initializers.
+  const existing = new Set((await db.all("SELECT name FROM sqlite_master WHERE type IN ('table','index')"))
+    .map((row) => row.name));
+  const missing = [];
+  for (const sql of businessOnly ? BUSINESS_SCHEMA : SCHEMA_STATEMENTS) {
+    const object = sql.match(/^CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/);
+    if (!object || !existing.has(object[1])) missing.push({ sql });
   }
-  // Idempotent column migrations for existing SQLite / D1 databases.
-  try {
-    await db.run("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
-  } catch {
-    // Column already exists.
-  }
-  try {
-    await db.run('ALTER TABLE members ADD COLUMN quota_pct REAL');
-  } catch {
-    // Column already exists.
-  }
-  for (const colSql of [
-    'ALTER TABLE members ADD COLUMN expected_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN email_hint TEXT',
-    'ALTER TABLE members ADD COLUMN email_address TEXT',
-    'ALTER TABLE members ADD COLUMN last_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN last_account_status TEXT',
-    "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'",
-    'ALTER TABLE members ADD COLUMN lock_reason TEXT',
-    'ALTER TABLE members ADD COLUMN lock_until INTEGER',
-    'ALTER TABLE members ADD COLUMN locked_at INTEGER',
-    'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT',
-  ]) {
-    try {
-      await db.run(colSql);
-    } catch {
-      // Column already exists.
+  await db.batch(missing);
+
+  // Current CREATE statements already contain these columns. Older installs need
+  // only the missing ALTERs, including when two Worker isolates migrate together.
+  const legacyColumns = {
+    members: ["role TEXT NOT NULL DEFAULT 'member'", 'quota_pct REAL', 'expected_email_hash TEXT',
+      'email_hint TEXT', 'email_address TEXT', 'last_email_hash TEXT', 'last_account_status TEXT',
+      "lock_mode TEXT NOT NULL DEFAULT 'auto'", 'lock_reason TEXT', 'lock_until INTEGER', 'locked_at INTEGER'],
+    device_odometers: ['session_watermarks_json TEXT'],
+  };
+  for (const [table, definitions] of Object.entries(legacyColumns)) {
+    if (!existing.has(table)) continue;
+    const columns = new Set((await db.all(`PRAGMA table_info(${table})`)).map((row) => row.name));
+    for (const definition of definitions) {
+      if (columns.has(definition.split(' ')[0])) continue;
+      try {
+        await db.run(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+      } catch (err) {
+        if (!/duplicate column name/i.test(err.message)) throw err;
+      }
     }
   }
 }

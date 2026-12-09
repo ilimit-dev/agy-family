@@ -3,12 +3,13 @@
 // including scheduled() Cron Triggers for proactive offline member alerts.
 
 import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
+import { UPDATE_SCHEMA } from '../../server-core/src/update-schema.mjs';
 import { ensureSchema } from '../../server-core/src/schema.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
 // burn DDL round-trips against D1 on every single HTTP request.
-const migratedBindings = new WeakSet();
-const migrationInFlight = new WeakMap();
+const businessMigrations = new WeakMap();
+const updateMigrations = new WeakMap();
 
 export function createD1Adapter(d1) {
   if (!d1 || typeof d1.prepare !== 'function') {
@@ -43,20 +44,16 @@ export function createD1Adapter(d1) {
   };
 }
 
-async function ensureMigratedOnce(rawD1, db) {
-  if (migratedBindings.has(rawD1)) return;
-  let promise = migrationInFlight.get(rawD1);
-  if (!promise) {
-    promise = ensureSchema(db)
-      .then(() => {
-        migratedBindings.add(rawD1);
-      })
-      .finally(() => {
-        migrationInFlight.delete(rawD1);
-      });
-    migrationInFlight.set(rawD1, promise);
+function migrateOnce(cache, binding, migrate) {
+  let pending = cache.get(binding);
+  if (!pending) {
+    pending = migrate().catch((err) => {
+      cache.delete(binding);
+      throw err;
+    });
+    cache.set(binding, pending);
   }
-  await promise;
+  return pending;
 }
 
 function extractEnvDefaults(env = {}) {
@@ -74,7 +71,7 @@ function extractEnvDefaults(env = {}) {
 export default {
   async fetch(request, env) {
     const db = createD1Adapter(env.DB);
-    await ensureMigratedOnce(env.DB, db);
+    await migrateOnce(businessMigrations, env.DB, () => ensureSchema(db, { businessOnly: true }));
 
     const app = createApp({
       db,
@@ -83,13 +80,16 @@ export default {
       envDefaults: extractEnvDefaults(env),
       runtime: 'cloudflare-workers',
       autoMigrate: false,
+      // Legacy board requests do not need the control schema. Initialize it in
+      // one native batch only when a control route actually needs its tables.
+      initUpdateSchema: () => migrateOnce(updateMigrations, env.DB, () => db.batch(UPDATE_SCHEMA.map((sql) => ({ sql })))),
     });
     return app(request);
   },
 
   async scheduled(_event, env, ctx) {
     const db = createD1Adapter(env.DB);
-    await ensureMigratedOnce(env.DB, db);
+    await migrateOnce(businessMigrations, env.DB, () => ensureSchema(db, { businessOnly: true }));
     const work = Promise.allSettled([
       checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
       syncServerPricingCache(db, { force: false }),

@@ -218,6 +218,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         {
           error: `Client version ${incomingClientVer || 'unknown'} is below the family minimum (v${minClientVer}). Run: agy-family update`,
           code: 'CLIENT_VERSION_TOO_OLD',
+          updateRequired: true,
           minClientVersion: minClientVer,
           serverVersion: SERVER_VERSION,
           clientVersion: incomingClientVer || null,

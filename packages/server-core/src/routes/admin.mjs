@@ -1,5 +1,6 @@
 // Admin console REST routes (/api/admin/* — strict same-origin, zero wildcard CORS).
 
+import { handleUpdateAdmin } from './updates.mjs';
 import { encodeInviteUri } from '../../../core/src/invite.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
@@ -48,6 +49,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   const { db, publicBaseUrl, envDefaults, fetchFn, auth } = ctx;
   const authErr = await auth.requireAdmin(request, now, url);
   if (authErr) return authErr;
+
+  const updates = await handleUpdateAdmin({ request, path, db, now, initUpdateSchema: ctx.initUpdateSchema });
+  if (updates) return updates;
 
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
