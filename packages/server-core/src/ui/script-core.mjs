@@ -1,9 +1,23 @@
 // Client i18n dictionary, reactive state, formatters, guide modal, skeleton, and fetchBoard.
 
+import { renderVersionReports } from './version-recovery.mjs';
+import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { formatPendingWindow } from '../../../core/src/quota-display.mjs';
 
 export function renderScriptCore() {
-  return `const formatPendingWindow = ${formatPendingWindow.toString()};
+  return `const safeVersion = ${safeVersion.toString()};
+const renderVersionReports = ${renderVersionReports.toString()};
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-recovery-copy]');
+  if (!button) return;
+  try {
+    await copyText(button.dataset.recoveryCopy);
+    showToast(lang === 'zh' ? '已复制' : 'Copied');
+  } catch {
+    showToast(lang === 'zh' ? '复制失败' : 'Copy failed', 'err');
+  }
+});
+const formatPendingWindow = ${formatPendingWindow.toString()};
 const I18N = {
   zh: {
     today: '今日', week: '近 7 天', cycle: '本周期', days30: '30 天',

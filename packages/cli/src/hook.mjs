@@ -4,6 +4,7 @@
 //   and optionally shows a gentle non-blocking reminder if the member is over their agreed cap.
 // - Stop hook: triggers a detached, throttled background delta sync right after each turn.
 
+import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -959,13 +960,7 @@ export async function handlePreInvocation(
       );
     } catch (err) {
       if (isVersionBlockedError(err)) {
-        const notice = formatInlineVersionNotice({
-          localVersion: HOOK_CLIENT_VERSION,
-          serverVersion: err?.serverVersion || '',
-          minClientVersion: err?.minClientVersion || '',
-          blockedByMinVersion: true,
-        });
-        if (notice) return buildZeroTokenMarkdownResponse(notice);
+        return buildZeroTokenMarkdownResponse(manualRecoveryGuide(err.minClientVersion));
       }
       return buildZeroTokenMarkdownResponse(`❌ 同步失败：${err?.message || err}`);
     }

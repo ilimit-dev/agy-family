@@ -1,5 +1,6 @@
 // Admin console REST routes (/api/admin/* — strict same-origin, zero wildcard CORS).
 
+import { deviceVersionReports } from '../version-reports.mjs';
 import { encodeInviteUri } from '../../../core/src/invite.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
@@ -81,6 +82,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       devicesByMember.set(d.member_id, list);
     }
 
+    const reports = await deviceVersionReports(db, settings.minClientVersion);
     const members = await Promise.all((membersRows || []).map(async (m) => {
       const q = resolvedQuotas.get(m.id);
       const bm = boardMemberById.get(m.id) || null;
@@ -105,6 +107,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         effective_quota_pct: q ? q.quotaPct : 0,
         is_auto_quota: q ? q.isAutoQuota : m.quota_pct === null || m.quota_pct === undefined,
         lock,
+        versionReports: reports.get(m.id) || [],
         devices: devicesByMember.get(m.id) || [],
       };
     }));
@@ -422,6 +425,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         { sql: 'DELETE FROM usage_buckets WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM device_odometers WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] },
+        { sql: 'DELETE FROM device_version_blocks WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM member_devices WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM subscription_quotas WHERE scope = ?', params: [`member:${id}`] },
         { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },

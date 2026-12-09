@@ -297,7 +297,7 @@ async function loadAdmin() {
             '<button class="btn btn-sm btn-danger" data-act="delete" data-id="' + esc(m.id) + '">' + esc(t('del')) + '</button>' +
           '</div>' +
         '</div>' +
-        devListHtml +
+        renderVersionReports(m.versionReports) + devListHtml +
         '<div class="member-edit-form" id="edit-form-' + esc(m.id) + '">' +
           '<div class="row-2">' +
             '<div class="field"><label>' + esc(t('name')) + '</label><input data-f="name" value="' + esc(m.name) + '" /></div>' +

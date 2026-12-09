@@ -6,6 +6,7 @@ import { MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
 import { estimateUsageUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
+import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { randomId, sha256Hex } from '../crypto.mjs';
 import {
   buildSubscriptionQuotaParams,
@@ -198,6 +199,14 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         !/^v?\d+\.\d+\.\d+/i.test(incomingClientVer) ||
         compareSemverStr(incomingClientVer, minClientVer) < 0)
     ) {
+      const blockedVersion = safeVersion(incomingClientVer);
+      // Keep device state independent of audit retention and six-hour alert deduplication.
+      await db.run(`INSERT INTO device_version_blocks (member_id, device_id, blocked_version, blocked_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
+        blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at, recovered_at=NULL, recovered_version=NULL
+        WHERE excluded.blocked_at >= MAX(blocked_at, COALESCE(recovered_at, 0))
+          AND (recovered_at IS NOT NULL OR blocked_version IS NOT excluded.blocked_version OR blocked_at <= excluded.blocked_at - 21600000)`,
+        [member.id, deviceId, blockedVersion, now]);
       const recentBlock = await db.get(
         `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.blocked' AND detected_at >= ? LIMIT 1`,
         [member.id, deviceId, now - 6 * 3_600_000],
@@ -222,6 +231,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         {
           error: `Client version ${incomingClientVer || 'unknown'} is below the family minimum (v${minClientVer}). Run: agy-family update`,
           code: 'CLIENT_VERSION_TOO_OLD',
+          updateRequired: true,
           minClientVersion: minClientVer,
           serverVersion: SERVER_VERSION,
           clientVersion: incomingClientVer || null,
@@ -665,13 +675,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     // Detect client version downgrade on the same device & client kind (e.g. rolling back to bypass checks)
+    let blockedAt = null;
     let versionDowngradeSummary = '';
     if (clientVersion) {
       try {
         const prevDev = await db.get(
-          'SELECT client_kind, client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+          `SELECT d.client_kind, d.client_version, b.blocked_at FROM (SELECT ? AS member_id, ? AS device_id) k
+           LEFT JOIN member_devices d USING (member_id, device_id)
+           LEFT JOIN device_version_blocks b ON b.member_id=k.member_id AND b.device_id=k.device_id AND b.recovered_at IS NULL`,
           [member.id, deviceId],
         );
+        blockedAt = prevDev?.blocked_at;
         if (
           prevDev &&
           prevDev.client_kind === clientKind &&
@@ -1048,6 +1062,13 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       fetchFn,
     });
 
+    // Only a fully accepted sync can resolve the block observed by this request.
+    if (blockedAt != null && now >= blockedAt && safeVersion(clientVersion) && !unverifiedHostedTotals &&
+        accountStatus !== 'mismatch' && !integrityBlockedCount && !body.incompleteSync && accepted === buckets.length) {
+      await db.run(`UPDATE device_version_blocks SET recovered_at=?, recovered_version=?
+        WHERE member_id=? AND device_id=? AND blocked_at=? AND recovered_at IS NULL`,
+        [now, safeVersion(clientVersion), member.id, deviceId, blockedAt]);
+    }
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,

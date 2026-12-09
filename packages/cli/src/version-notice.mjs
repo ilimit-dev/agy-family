@@ -2,6 +2,7 @@
 // Compares local CLI version against the family board's reported serverVersion / minClientVersion
 // with zero extra network calls and strict `X.Y.Z` allowlisting to prevent remote prompt injection.
 
+import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { clientConfigDir, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
@@ -46,11 +47,11 @@ export function assessClientVersion({
   const belowMin = Boolean(minVer && compareSemver(local, minVer) < 0);
   const belowServer = Boolean(srv && compareSemver(local, srv) < 0);
 
-  if (belowMin || (blockedByMinVersion && !minVer && belowServer)) {
+  if (belowMin || (blockedByMinVersion && !minVer)) {
     return {
       level: 'blocked',
       local,
-      target: minVer || srv,
+      target: minVer,
       serverVersion: srv,
       minClientVersion: minVer,
     };
@@ -77,14 +78,14 @@ export function recordVersionBlockResult({ home = homedir(), err, now = Date.now
   if (!isVersionBlockedError(err)) return false;
   const lastResPath = join(clientConfigDir(home), 'last-result.json');
   const prev = readJsonSafe(lastResPath) || {};
-  const minVer = normalizeSemver(err.minClientVersion || prev.minClientVersion || '');
+  const minVer = normalizeSemver(err.minClientVersion);
   const srvVer = normalizeSemver(err.serverVersion || prev.serverVersion || '');
   writeJsonAtomic(
     lastResPath,
     {
       ...prev,
       blockedByMinVersion: true,
-      ...(minVer ? { minClientVersion: minVer } : {}),
+      minClientVersion: minVer,
       ...(srvVer ? { serverVersion: srvVer } : {}),
       versionBlockedAt: now,
     },
@@ -106,7 +107,7 @@ export function checkPreInvocationVersionReminder({
     minClientVersion: lastRes.minClientVersion,
     blockedByMinVersion: Boolean(lastRes.blockedByMinVersion),
   });
-  if (info.level === 'ok' || !info.target) return null;
+  if (info.level === 'ok') return null;
 
   const reminderPath = join(clientConfigDir(home), 'last-version-reminder.json');
   const prev = readJsonSafe(reminderPath);
@@ -121,6 +122,7 @@ export function checkPreInvocationVersionReminder({
   writeJsonAtomic(reminderPath, { sentAt: now, level: info.level, target: info.target }, 0o600);
 
   if (info.level === 'blocked') {
+    if (!info.target) return manualRecoveryGuide('');
     return `> **agy-family 同步已暂停**：家庭组管理员要求客户端不低于 \`v${info.target}\`（当前 \`v${info.local}\`），请运行 \`agy-family update\` 升级以恢复同步。`;
   }
   return `> **agy-family 提醒**：当前客户端 \`v${info.local}\` 落后于家庭组看板 \`v${info.target}\`，运行 \`agy-family update\` 即可一键升级。`;
@@ -133,6 +135,7 @@ export function formatInlineVersionNotice({
   blockedByMinVersion = false,
 } = {}) {
   const info = assessClientVersion({ localVersion, serverVersion, minClientVersion, blockedByMinVersion });
+  if (info.level === 'blocked' && !info.target) return manualRecoveryGuide('');
   if (info.level === 'blocked' && info.target) {
     return `⛔ **同步已暂停**：管理员要求客户端 \`>= v${info.target}\`（当前 \`v${info.local}\`），请运行 \`agy-family update\` 升级。`;
   }
@@ -149,6 +152,7 @@ export function formatCliVersionNotice({
   blockedByMinVersion = false,
 } = {}) {
   const info = assessClientVersion({ localVersion, serverVersion, minClientVersion, blockedByMinVersion });
+  if (info.level === 'blocked' && !info.target) return manualRecoveryGuide('');
   if (info.level === 'blocked' && info.target) {
     return `⚠ Client v${info.local} is below the family minimum v${info.target} (sync paused). Run: agy-family update`;
   }

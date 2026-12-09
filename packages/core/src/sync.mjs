@@ -1,5 +1,6 @@
 // Privacy-safe sync payload builder, delta-bucket differ, and HTTP client.
 
+import { manualRecoveryGuide } from './version-recovery.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -15,6 +16,8 @@ import { syncPersonalAccountQuota } from './cloud-quota.mjs';
 import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
 import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
+
+const DEFAULT_CLIENT_VERSION = '0.6.54';
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');
@@ -88,7 +91,7 @@ export function diffSyncBuckets(buckets, syncedHashes = null, { fullSync = false
 export async function buildSyncPayload({
   deviceId,
   clientKind = 'cli',
-  clientVersion = '0.6.54',
+  clientVersion = DEFAULT_CLIENT_VERSION,
   home,
   roots = null,
   sourceFilter = 'all',
@@ -249,7 +252,7 @@ export async function buildSyncPayload({
     deviceId: effectiveDeviceId,
     client: {
       kind: clientKind === 'extension' ? 'extension' : 'cli',
-      version: String(clientVersion || '0.6.54').slice(0, 24),
+      version: String(clientVersion || DEFAULT_CLIENT_VERSION).slice(0, 24),
       ...(platformLabel ? { platform: platformLabel } : {}),
     },
     account: {
@@ -314,6 +317,9 @@ async function postSyncBatch(endpoint, token, payload, fetchFn, timeoutMs) {
         if (typeof json.minClientVersion === 'string') err.minClientVersion = json.minClientVersion;
         if (typeof json.serverVersion === 'string') err.serverVersion = json.serverVersion;
       }
+      if (res.status === 426 || err.code === 'CLIENT_VERSION_TOO_OLD') {
+        err.message = manualRecoveryGuide(err.minClientVersion);
+      }
       throw err;
     }
     if (json?.ok !== true || !Number.isInteger(json.acceptedBuckets) || json.acceptedBuckets < 0 || json.acceptedBuckets > payload.buckets.length) {
@@ -338,8 +344,9 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
     const last = offset + batch.length === buckets.length;
     assertCurrent?.();
     // A failed or partially accepted earlier batch cannot be covered by the final one.
-    const covered = last && usageThroughAt && acceptedBuckets === offset && !integrityBlocked;
-    const body = { ...common, ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
+    const completeBatch = last && acceptedBuckets === offset && !integrityBlocked;
+    const covered = completeBatch && usageThroughAt;
+    const body = { ...common, ...(!completeBatch ? { incompleteSync: true } : {}), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
     const { acceptedBucketIndexes, integrityBlockedBucketIndexes, ...result } = await postSyncBatch(endpoint, token, body, fetchFn, timeoutMs);
     acceptedBuckets += result.acceptedBuckets;
     integrityBlocked += result.integrityBlocked || 0;
@@ -387,7 +394,7 @@ export async function fetchMemberIdentity({ url, token, deviceId, fetchFn = glob
   if (identity?.expectedEmailHash === undefined) {
     // Older boards identify the member on /auth/me but return the current binding
     // only on /sync. Verify it with an empty heartbeat before scanning any usage.
-    const heartbeat = await pushSyncPayload({ url, token, fetchFn, payload: { deviceId, buckets: [] } });
+    const heartbeat = await pushSyncPayload({ url, token, fetchFn, payload: { deviceId, client: { kind: 'cli', version: DEFAULT_CLIENT_VERSION }, incompleteSync: true, buckets: [] } });
     const member = heartbeat.member;
     if (!member?.id || (identity && member.id !== identity.memberId)) throw new Error('Cannot verify member identity.');
     identity = { memberId: member.id, memberName: member.name || identity?.memberName, expectedEmailHash: member.expectedEmailHash };

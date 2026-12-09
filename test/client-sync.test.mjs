@@ -165,7 +165,9 @@ test('legacy board verifies binding with a metadata-only heartbeat before the jo
   const identity = await fetchMemberIdentity({ url: 'https://board.test', token: 'fixture', deviceId: 'device', fetchFn: async (url, opts) => {
     calls.push(new URL(url).pathname);
     if (url.endsWith('/me')) return Response.json({ authenticated: true, memberId: 'm', memberName: 'M' });
-    assert.deepEqual(JSON.parse(opts.body), { deviceId: 'device', buckets: [] });
+    const payload = JSON.parse(opts.body);
+    assert.match(payload.client.version, /^\d+\.\d+\.\d+$/);
+    assert.deepEqual(payload, { deviceId: 'device', client: { kind: 'cli', version: payload.client.version }, incompleteSync: true, buckets: [] });
     return Response.json({ ok: true, acceptedBuckets: 0, member: { id: 'm', expectedEmailHash } });
   } });
   assert.deepEqual(calls, ['/api/auth/me', '/api/sync']);
@@ -183,12 +185,17 @@ test('batch checkpoints survive a partial sync and retry only outstanding bucket
   const fetchFn = async (_url, opts) => {
     const body = JSON.parse(opts.body);
     sent.push(body);
-    if (sent.length === 2) return Response.json({ error: 'fixture interruption' }, { status: 503 });
+    if (sent.length === 2) return Response.json({ error: 'untrusted command', minClientVersion: '3.0.0; bad' }, { status: 426 });
     return Response.json({ ok: true, acceptedBuckets: body.buckets.length, integrityBlocked: 1,
       member: { id: 'm', count: sent.length }, masterQuotaUpdated: Boolean(body.subscriptionQuota) });
   };
   const checkpoint = () => JSON.parse(readFileSync(join(clientConfigDir(home), 'synced-hashes.json')));
-  await assert.rejects(pushClientSync({ cfg, home, payload, nextSyncedHashes: diff.nextSyncedHashes, fetchFn }), /interruption/);
+  await assert.rejects(pushClientSync({ cfg, home, payload, nextSyncedHashes: diff.nextSyncedHashes, fetchFn }), err => {
+    assert.equal(err.status, 426);
+    assert.match(err.message, /agy-family --version.*agy-family update.*agy-family sync/);
+    assert.doesNotMatch(err.message, /bad|untrusted/);
+    return true;
+  });
   assert.deepEqual(sent.map((b) => b.buckets.length), [1000, 4]);
   assert.deepEqual(checkpoint(), diffSyncBuckets(buckets.slice(0, 1000)).nextSyncedHashes);
   assert.equal(sent[0].odometer, undefined);

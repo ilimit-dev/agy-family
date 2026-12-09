@@ -611,7 +611,7 @@ async function loadMemberDetail(memberId, opts) {
               : (lang === 'zh' ? '用量同步进度未知' : 'Usage coverage unknown')) + '</div>' +
           '</div>';
         }).join('') + '</div>'
-      : '<div class="detail-foot-meta">' + esc(lang === 'zh' ? '暂无已上报设备' : 'No devices reported') + '</div>';
+      : d.versionReports?.length ? '' : '<div class="detail-foot-meta">' + esc(lang === 'zh' ? '暂无已上报设备' : 'No devices reported') + '</div>';
 
     const srcHeadParts = sourceParts(d.sources);
     const card2Meta = srcHeadParts.length
@@ -636,7 +636,7 @@ async function loadMemberDetail(memberId, opts) {
       : '<div style="font-size:11px;color:var(--muted)">' + (lang === 'zh' ? '当前窗口暂无模型用量' : 'No model usage in this window') + '</div>';
     const card3MetaParts = [];
     if (modList.length) card3MetaParts.push(modList.length + (lang === 'zh' ? ' 模型' : ' models'));
-    card3MetaParts.push((d.deviceCount || 0) + (lang === 'zh' ? ' 台设备' : ' dev'));
+    card3MetaParts.push(Math.max(d.deviceCount || 0, d.versionReports?.length || 0) + (lang === 'zh' ? ' 台设备' : ' dev'));
     const card3Meta = '<span class="detail-col-meta mono">' + esc(card3MetaParts.join(' · ')) + '</span>';
 
     const auditEv = (d.recentIntegrityEvents || [])[0] || null;
@@ -680,7 +680,7 @@ async function loadMemberDetail(memberId, opts) {
         '<div class="detail-col">' +
           '<div class="detail-col-head"><h4>' + (lang === 'zh' ? '模型占比与设备' : 'Models & devices') + '</h4>' + card3Meta + '</div>' +
           modRows +
-          devRows +
+          renderVersionReports(d.versionReports, false) + devRows +
           card3Bottom +
         '</div>' +
       '</div>';
@@ -1010,6 +1010,7 @@ function renderMemberRows(d) {
         '<div class="member-info">' +
           '<div class="member-name-row"><span class="dot" style="background:' + esc(m.color) + '"></span><span class="member-name">' + esc(m.name) + '</span>' + roleTag + meTag + clientVerTag + lockTag + statusTag + acctAlertTag + integrityTag + '</div>' +
           '<div class="member-sub"><span class="meta-chunk"><span class="live-dot ' + (m.online ? 'on' : 'off') + '"></span><span>' + esc(m.online ? t('online') : t('offline')) + ' ' + esc(fmtAgo(m.lastSeenAt)) + '</span></span>' + emailRowItem + '</div>' +
+          (m.updateDeviceCount ? '<span class="ntag ntag-warn">' + m.updateDeviceCount + (lang === 'zh' ? ' 台设备需要更新' : ' devices need updating') + '</span>' : '') +
           devRowHtml +
         '</div>' +
       '</div></td>' +

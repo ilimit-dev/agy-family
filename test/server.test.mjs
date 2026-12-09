@@ -4275,3 +4275,64 @@ test('hosted usage retains its source on the board and respects the server accou
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_odometers WHERE device_id = ?', ['third'])).n, 1);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_sync_coverage WHERE device_id = ?', ['third'])).n, 1);
 });
+
+test('device recovery scopes first-contact blocks and waits for a successful matching sync', async (t) => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  let now = Date.now();
+  const app = createApp({ db, adminKey: 'manager', nowFn: () => ++now });
+  const admin = { 'X-Admin-Key': 'manager' };
+  const req = (path, headers, body, method = body ? 'POST' : 'GET') => app(new Request('https://board.test' + path, {
+    method, headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const member = async name => (await req('/api/admin/members', admin, { name })).json();
+  const a = await member('Member');
+  const b = await member('Second');
+  const own = { Authorization: 'Bearer ' + a.token };
+  const sync = (deviceId, version, extra = {}) => req('/api/sync', own, { deviceId, client: { version }, buckets: [], ...extra });
+  const setMinimum = v => req('/api/admin/settings', admin, { minClientVersion: v }, 'PATCH');
+  const detail = async headers => (await req('/api/board/member/' + a.member.id, headers)).json();
+  const reports = async () => (await detail(own)).versionReports;
+  await sync('firstXabcd', '1.0.0');
+  await setMinimum('2.0.0');
+  assert.equal((await reports())[0].status, 'update');
+  for (const [id, version] of [['firstXabcd', '1.0.0'], ['otherYabcd', undefined]]) {
+    const res = await sync(id, version);
+    assert.equal(res.status, 426);
+    assert.equal((await res.json()).updateRequired, true);
+  }
+  const blocked = await reports();
+  assert.deepEqual(blocked.map(d => [d.suffix, d.status, d.version]), [['Xabcd', 'blocked', '1.0.0'], ['Yabcd', 'blocked', '']]);
+  await sync('firstXabcd', '1.0.0');
+  assert.deepEqual(await reports(), blocked);
+  for (const headers of [{}, { Authorization: 'Bearer ' + b.token }]) {
+    assert.equal((await detail(headers)).versionReports, undefined);
+  }
+  await req('/api/admin/settings', admin, { boardViewKey: 'view' }, 'PATCH');
+  assert.equal((await detail({ 'x-view-key': 'view' })).versionReports, undefined);
+  const overview = await (await req('/api/admin/overview', admin)).json();
+  assert.deepEqual(overview.members.find(m => m.id === a.member.id).versionReports, blocked);
+  // An unacknowledged bucket and a non-final batch both leave the block pending.
+  await sync('firstXabcd', '2.0.0', { buckets: [null] });
+  await sync('firstXabcd', '2.0.0', { incompleteSync: true });
+  assert.deepEqual(await reports(), blocked);
+  const run = db.run;
+  db.run = (sql, params) => {
+    if (sql.includes('SET recovered_at=')) throw new Error('fixture final write failure');
+    return run(sql, params);
+  };
+  assert.equal((await sync('firstXabcd', '2.0.0')).status, 500);
+  db.run = run;
+  assert.deepEqual(await reports(), blocked);
+  await setMinimum('1.0.0');
+  assert.equal((await reports())[0].status, 'ok');
+  await setMinimum('2.0.0');
+  await sync('firstXabcd', '2.1.0');
+  const recovered = await reports();
+  assert.equal(recovered[0].status, 'recovered');
+  assert.equal(recovered[0].version, '2.1.0');
+  assert.ok(recovered[0].recoveredAt > recovered[0].blockedAt);
+  assert.deepEqual(recovered[1], blocked[1]);
+  await sync('firstXabcd', '1.0.0');
+  assert.equal((await reports())[0].status, 'blocked');
+});

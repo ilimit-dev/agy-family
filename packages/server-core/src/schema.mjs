@@ -229,6 +229,21 @@ export async function ensureSchema(db) {
   for (const sql of SCHEMA_STATEMENTS) {
     await db.run(sql);
   }
+  // Import old audit records once. Commits the table and its history together.
+  const migrated = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='device_version_blocks'");
+  if (!migrated) {
+    await db.batch([
+      { sql: `CREATE TABLE IF NOT EXISTS device_version_blocks (
+          member_id TEXT NOT NULL, device_id TEXT NOT NULL,
+          blocked_version TEXT, blocked_at INTEGER NOT NULL,
+          recovered_version TEXT, recovered_at INTEGER,
+          PRIMARY KEY (member_id, device_id)
+        )`, params: [] },
+      { sql: `INSERT OR IGNORE INTO device_version_blocks (member_id, device_id, blocked_at)
+          SELECT member_id, device_id, MAX(detected_at) FROM integrity_events
+          WHERE kind = 'version.blocked' GROUP BY member_id, device_id`, params: [] },
+    ]);
+  }
   // Idempotent column migrations for existing SQLite / D1 databases.
   try {
     await db.run("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");

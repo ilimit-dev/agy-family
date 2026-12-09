@@ -1,3 +1,4 @@
+import { deviceVersionReports } from './version-reports.mjs';
 import { USAGE_SOURCES } from '../../core/src/usage-sources.mjs';
 // Framework-free Web Standard Fetch API server shared across Cloudflare Workers (D1)
 // and Docker / Node.js (built-in node:sqlite).
@@ -121,6 +122,12 @@ export function createApp({
           : 'all';
         const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
         const payload = { ...board, serverVersion: SERVER_VERSION, viewer: access.viewer };
+        if (settings.minClientVersion && access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId)) {
+          const reports = await deviceVersionReports(db, settings.minClientVersion, access.viewer.isAdmin ? null : access.viewer.memberId);
+          payload.members = board.members.map(m => reports.has(m.id) ? {
+            ...m, updateDeviceCount: reports.get(m.id).filter(d => ['blocked', 'update'].includes(d.status)).length,
+          } : m);
+        }
         return jsonRes(payload, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
 
@@ -172,6 +179,11 @@ export function createApp({
             : 'today';
         const detail = await buildMemberDetailPayload(db, memberId, { period, from, to, envDefaults, now });
         if (!detail) return jsonRes({ error: 'Member not found.' }, 404, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
+        if (access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId === memberId)) {
+          detail.versionReports = (await deviceVersionReports(db, settings.minClientVersion, memberId)).get(memberId) || [];
+        } else {
+          detail.recentIntegrityEvents = detail.recentIntegrityEvents.filter(e => e.kind !== 'version.blocked');
+        }
         return jsonRes({ ...detail, serverVersion: SERVER_VERSION }, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
 
