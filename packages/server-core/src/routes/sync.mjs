@@ -179,9 +179,13 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           ? 'mismatch'
           : 'unknown';
     const effectiveRawBuckets = accountStatus === 'mismatch' ? [] : buckets;
-    // A recently bound member may still have an unbound client configuration.
-    const unverifiedHostedTotals = expectedEmailHash &&
-      (reportedAccountStatus === 'unbound' || buckets.some((b) => isHostedUsageSource(b?.source)));
+    // A recently bound member may still have a stale unbound client configuration,
+    // or a client may send hosted buckets without verified bound-account status.
+    const unverifiedHostedTotals = Boolean(
+      expectedEmailHash &&
+      (reportedAccountStatus === 'unbound' ||
+        (accountStatus !== 'verified' && buckets.some((b) => isHostedUsageSource(b?.source)))),
+    );
 
     const settings = await loadSettings(db, envDefaults);
 
@@ -295,7 +299,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       if (!Number.isFinite(hourMs) || hourMs < minAllowedTs || hourMs > maxAllowedTs) continue;
       const normalizedHour = Math.floor(hourMs / 3_600_000) * 3_600_000;
       const source = normalizeUsageSource(b.source);
-      if (expectedEmailHash && isHostedUsageSource(source)) continue;
+      if (expectedEmailHash && (accountStatus !== 'verified' || reportedAccountStatus === 'unbound') && isHostedUsageSource(source)) continue;
       let model = normalizeModelName(b.model).replace(/[\x00-\x1f\x7f]/g, '').trim() || 'Unknown';
       if (!isKnownModelRate(model, rateCheckOpts)) {
         if (unknownModelsSeen.size >= MAX_UNKNOWN_MODELS_PER_SYNC && !unknownModelsSeen.has(model)) {

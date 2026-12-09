@@ -14,6 +14,7 @@ import { normalizeBaseUrl } from './invite.mjs';
 import { syncPersonalAccountQuota } from './cloud-quota.mjs';
 import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
+import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');
@@ -100,6 +101,7 @@ export async function buildSyncPayload({
   ideStateDbPath = '',
   sqlJsModule = null,
   accountLedger = null,
+  trustHostedSources = false,
   fullSync = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
   now = Date.now(),
@@ -125,7 +127,17 @@ export async function buildSyncPayload({
       // Usage sync must still proceed when the personal quota read fails.
     }
   }
-  const scan = await scanLocalUsage({ home, roots, sourceFilter, reader, fileCache, expectedEmailHash, forceRead: fullSync });
+  const cleanExpected = normalizeSha256Hex(expectedEmailHash);
+  const scan = await scanLocalUsage({
+    home,
+    roots,
+    sourceFilter,
+    reader,
+    fileCache,
+    expectedEmailHash: cleanExpected,
+    trustHostedSources: Boolean(trustHostedSources),
+    forceRead: fullSync,
+  });
   const sinceMs = now - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
   const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
 
@@ -149,10 +161,31 @@ export async function buildSyncPayload({
           now,
         });
 
+  const verifiedHosted = Array.isArray(scan.verifiedHostedSources) ? scan.verifiedHostedSources : [];
+  const primaryActiveHash =
+    detected.emailHash || (cleanExpected && verifiedHosted.length > 0 ? cleanExpected : null);
+  const primarySource = detected.emailHash
+    ? detected.source || 'none'
+    : cleanExpected && verifiedHosted.length > 0
+      ? 'hosted-token'
+      : detected.source || 'none';
+  const activeBySource = { ...(detected.bySource || {}) };
+  if (cleanExpected) {
+    const cliFallback = detected.bySource?.cli || detected.emailHash || null;
+    for (const src of USAGE_SOURCES) {
+      if (!isHostedUsageSource(src)) continue;
+      if (verifiedHosted.includes(src)) {
+        activeBySource[src] = cleanExpected;
+      } else if (trustHostedSources) {
+        activeBySource[src] = cliFallback;
+      }
+    }
+  }
+
   const attr = applyAccountAttributionFilter(allBuckets, {
     expectedEmailHash,
-    activeEmailHash: detected.emailHash || '',
-    activeBySource: detected.bySource,
+    activeEmailHash: primaryActiveHash || '',
+    activeBySource,
     syncedHashes,
     ledger: accountLedger,
     now,
@@ -165,7 +198,6 @@ export async function buildSyncPayload({
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
 
-  const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   const effectiveStatus =
     diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'
       ? 'verified'
@@ -181,7 +213,7 @@ export async function buildSyncPayload({
       ? cleanExpected
       : effectiveStatus === 'mismatch'
         ? mismatchSentinelHash
-        : detected.emailHash || null;
+        : primaryActiveHash || null;
 
   const rawPlat = typeof process !== 'undefined' ? process.platform : '';
   const platformLabel = rawPlat === 'darwin' ? 'macOS' : rawPlat === 'win32' ? 'Windows' : rawPlat === 'linux' ? 'Linux' : '';
@@ -222,7 +254,7 @@ export async function buildSyncPayload({
     },
     account: {
       emailHash: effectiveReportedHash,
-      source: detected.source || 'none',
+      source: primarySource,
       status: effectiveStatus,
     },
     syncedAt: now,
@@ -247,6 +279,8 @@ export async function buildSyncPayload({
       deltaSaved: Math.max(0, diff.totalBuckets - diff.changedBuckets),
       accountStatus: effectiveStatus,
       pausedByMismatch: attr.pausedByMismatch && diff.buckets.length === 0,
+      skippedHostedDbs: Number(scan.skippedHostedDbs) || 0,
+      skippedHostedSources: Array.isArray(scan.skippedHostedSources) ? scan.skippedHostedSources : [],
     },
   };
 }

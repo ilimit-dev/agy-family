@@ -9,6 +9,19 @@ export const SCRIPT_BOARD = `function fmtRateShort(r) {
   return '$' + fmtN(r.input) + '/$' + fmtN(r.output) + '/$' + fmtN(r.cacheRead);
 }
 
+const seenHostedSources = new Set();
+function syncHostedFilterButtons(tb) {
+  const hostEl = document.getElementById('sourceFilter');
+  if (!hostEl) return;
+  for (const key of ['orca', 't3code', 'acp']) {
+    if ((tb && tb[key + 'Usd'] > 0) || sourceFilter === key) {
+      seenHostedSources.add(key);
+    }
+    const btn = hostEl.querySelector('button[data-src="' + key + '"]');
+    if (btn) btn.hidden = !seenHostedSources.has(key);
+  }
+}
+
 function sourceParts(sources, pctSuffix = 'Pct') {
   return Object.entries({ desktop: 'IDE', cli: 'CLI', orca: 'Orca', t3code: 'T3 Code', acp: 'ACP' })
     .filter(([key]) => sources?.[key + 'Usd'] > 0)
@@ -1212,6 +1225,7 @@ function renderBoard(d) {
         : (lang === 'zh' ? '自动均分 · 每人 ' + equalShareLbl : 'Auto-equal · ' + equalShareLbl + ' each');
 
   // KPI 3: Cache Hit & Client Split %
+  syncHostedFilterButtons(tb);
   document.getElementById('kpiCacheVal').textContent = tb.totalTokens > 0 ? (tb.cacheHitPct || 0) + '%' : '—';
   document.getElementById('kpiClientSplit').textContent = s.totalUsd > 0
     ? sourceParts(tb, 'SharePct').join(' · ')

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  normalizeSha256Hex, pushSyncPayload, sameBoardUrl,
+  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, sameBoardUrl,
 } from '../../core/src/index.mjs';
 
 import { cancelPendingSync, pendingScope } from './pending-sync.mjs';
@@ -116,6 +116,15 @@ export async function refreshSyncBinding(cfg, home, deviceId, fetchFn) {
     writeJsonAtomic(join(dir, 'client.json'), { ...current, memberId: identity.memberId, expectedEmailHash: expected }, 0o600);
   }
   Object.assign(cfg, { memberId: identity.memberId, expectedEmailHash: expected });
+}
+
+// Avoid doubling request volume on every periodic sync: only preflight /api/auth/me when the
+// client has no memberId yet or believes it is unbound while local hosted DBs exist.
+export async function maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn) {
+  if (!cfg?.url || !cfg?.token) return;
+  const hasBinding = Boolean(normalizeSha256Hex(cfg.expectedEmailHash));
+  if (cfg.memberId && (hasBinding || !hasLocalHostedConversationDbs(home))) return;
+  await refreshSyncBinding(cfg, home, deviceId, fetchFn);
 }
 
 export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent }) {

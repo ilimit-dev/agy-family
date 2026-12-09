@@ -394,6 +394,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         ],
       });
       if (nextExpectedHash !== (existing.expected_email_hash || null)) {
+        stmts.push({ sql: 'DELETE FROM device_odometers WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM subscription_quotas WHERE scope = ?', params: [`member:${id}`] });
       }

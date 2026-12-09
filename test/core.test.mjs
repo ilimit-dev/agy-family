@@ -1866,16 +1866,21 @@ test('hosted root discovery follows Orca platform profiles and T3 Code instance 
   const upgrade = await buildSyncPayload({ ...opts, fileCache: first.scan.nextCache });
   assert.equal(upgrade.scan.scannedDbs, 3);
 
-  // Even a matching desktop login cannot establish the account of historical hosted steps.
+  // Without local per-root token verification or explicit opt-in, bound mode skips unverified hosted DBs
+  // cleanly without poisoning scan.complete / usageThroughAt / native coverage.
   const bound = await buildSyncPayload({ ...opts, expectedEmailHash: opts.activeEmailHash, fileCache: upgrade.scan.nextCache });
   assert.deepEqual(bound.payload.buckets, []);
   assert.deepEqual(bound.scan.nextCache, {});
   assert.equal(bound.scan.skippedHostedDbs, 3);
+  assert.deepEqual(bound.scan.skippedHostedSources, ['acp', 'orca', 't3code']);
   assert.equal(bound.scan.scannedDbs, 0);
   assert.equal(bound.scan.readFailed, false);
-  assert.equal(bound.payload.odometer, null);
-  assert.equal(bound.payload.sessionWatermarks, undefined);
-  assert.equal(bound.payload.usageThroughAt, undefined);
+  assert.equal(bound.scan.complete, true);
+  assert.equal(bound.payload.odometer.dbFiles, 0);
+  assert.equal(typeof bound.payload.usageThroughAt, 'number');
+  // Compact 22-char base64url fingerprints stay lean in scan-cache.json.
+  const orcaCache = Object.values(upgrade.scan.nextCache).find((item) => item.entries?.[0]?.source === 'orca');
+  assert.equal(orcaCache.fingerprints[0].length, 22);
 });
 
 test('physical aliases count once and inaccessible hosted roots do not block bound native usage', async (t) => {
@@ -1904,8 +1909,142 @@ test('physical aliases count once and inaccessible hosted roots do not block bou
   const bound = await scanLocalUsage({ home, reader, expectedEmailHash: 'b'.repeat(64) });
   assert.deepEqual(bound.entries.map((e) => e.source), ['cli']);
   assert.equal(bound.readFailed, false);
-  assert.equal(bound.complete, false);
+  assert.equal(bound.hostedDiscoverySkipped, true);
+  assert.equal(bound.complete, true);
   assert.equal((await scanLocalUsage({ home, reader })).readFailed, true);
+});
+
+test('hosted per-root auth verifies local tokens, excludes API-key/other-account stores, honors trustHostedSources, and preserves symlinked ~/.gemini', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-hosted-auth-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const now = Date.now();
+  const familyEmail = 'alice@family.example';
+  const personalEmail = 'alice.personal@other.example';
+  const expectedHash = hashEmailSha256(familyEmail);
+  const personalHash = hashEmailSha256(personalEmail);
+  const makeJwt = (email) =>
+    `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ email, email_verified: true })).toString('base64url')}.sig`;
+  let stepSeed = 100;
+  const writeStepDb = (dir, filename, count = 1) => {
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, filename));
+    db.exec('CREATE TABLE IF NOT EXISTS steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    const stmt = db.prepare('INSERT INTO steps VALUES (15, 3, ?)');
+    for (let i = 0; i < count; i++) stmt.run(makeStepMetadata({ tsMs: now - i * 1000, input: ++stepSeed }));
+    db.close();
+  };
+
+  // 1. T3 Code instance signed into bound family email -> verified automatically even without native login.
+  const t3FamilyApp = join(home, '.t3', 'userdata', 'providers', 'antigravity', '1'.repeat(64), 'antigravity-acp');
+  writeStepDb(join(t3FamilyApp, 'conversations'), 'fam.db', 2);
+  writeFileSync(join(t3FamilyApp, 'settings.json'), JSON.stringify({ auth: { type: 'oauth-personal' } }));
+  writeFileSync(join(t3FamilyApp, 'antigravity-oauth-token'), JSON.stringify({ id_token: makeJwt(familyEmail) }));
+
+  // 2. T3 Code instance using gemini-api-key (even with stale OAuth file) -> excluded cleanly.
+  const t3ApiKeyApp = join(home, '.t3', 'userdata', 'providers', 'antigravity', '2'.repeat(64), 'antigravity-acp');
+  writeStepDb(join(t3ApiKeyApp, 'conversations'), 'apikey.db', 5);
+  writeFileSync(join(t3ApiKeyApp, 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeFileSync(join(t3ApiKeyApp, 'antigravity-oauth-token'), JSON.stringify({ id_token: makeJwt(familyEmail) }));
+
+  // 3. T3 Code instance signed into a different personal email -> excluded cleanly (not counted as unverified skip).
+  const t3OtherApp = join(home, '.t3', 'userdata', 'providers', 'antigravity', '3'.repeat(64), 'antigravity-acp');
+  writeStepDb(join(t3OtherApp, 'conversations'), 'other.db', 4);
+  writeFileSync(join(t3OtherApp, 'acp_token.json'), JSON.stringify({ id_token: makeJwt(personalEmail) }));
+
+  // 4. Orca slot with copied token file matching family email -> verified automatically.
+  const orcaFileSlot = join(home, 'orca', 'agy-sessions', 'a'.repeat(32));
+  writeStepDb(join(orcaFileSlot, 'conversations'), 'file-slot.db', 3);
+  writeFileSync(
+    join(orcaFileSlot, 'antigravity-oauth-token'),
+    'go-keyring-base64:' + Buffer.from(JSON.stringify({ id_token: makeJwt(familyEmail) })).toString('base64'),
+  );
+
+  // 5. Orca slot without token file (macOS/Windows Keychain mode) -> unverified by default, included on opt-in.
+  const orcaKeychainSlot = join(home, 'orca', 'agy-sessions', 'b'.repeat(32));
+  writeStepDb(join(orcaKeychainSlot, 'conversations'), 'keychain-slot.db', 6);
+
+  const roots = defaultConversationRoots(home, { env: { ORCA_USER_DATA_PATH: join(home, 'orca') } });
+
+  // Default bound mode (no native login detected at all): verified T3 + file-token Orca are uploaded cleanly!
+  const defRes = await buildSyncPayload({
+    home,
+    roots,
+    now,
+    expectedEmailHash: expectedHash,
+    activeEmailHash: '',
+    refreshPersonalQuota: false,
+  });
+  assert.equal(defRes.payload.account.status, 'verified');
+  assert.equal(defRes.payload.account.emailHash, expectedHash);
+  assert.equal(defRes.payload.account.source, 'hosted-token');
+  assert.deepEqual(
+    defRes.payload.buckets.map((b) => [b.source, b.steps]),
+    [['orca', 3], ['t3code', 2]],
+  );
+  assert.equal(defRes.stats.skippedHostedDbs, 1);
+  assert.deepEqual(defRes.stats.skippedHostedSources, ['orca']);
+  assert.equal(defRes.scan.complete, true);
+  assert.equal(typeof defRes.payload.usageThroughAt, 'number');
+
+  // Opt-in trustHostedSources with matching active login includes Keychain Orca slot too (still excludes API-key & other-account).
+  const trustedMatch = await buildSyncPayload({
+    home,
+    roots,
+    now,
+    expectedEmailHash: expectedHash,
+    activeEmailHash: expectedHash,
+    trustHostedSources: true,
+    refreshPersonalQuota: false,
+  });
+  assert.deepEqual(
+    trustedMatch.payload.buckets.map((b) => [b.source, b.steps]),
+    [['orca', 9], ['t3code', 2]],
+  );
+  assert.equal(trustedMatch.stats.skippedHostedDbs, 0);
+
+  // Opt-in trustHostedSources while active login is mismatched pauses unverified Orca via ledger, while keeping verified T3!
+  const trustedMismatch = await buildSyncPayload({
+    home,
+    roots,
+    now,
+    expectedEmailHash: expectedHash,
+    activeEmailHash: personalHash,
+    trustHostedSources: true,
+    refreshPersonalQuota: false,
+  });
+  assert.deepEqual(
+    trustedMismatch.payload.buckets.map((b) => [b.source, b.steps]),
+    [['t3code', 2]],
+  );
+
+  // Benign symlinked ~/.gemini (dotfile manager / external disk) stays native and complete under bound mode.
+  const dotHome = mkdtempSync(join(tmpdir(), 'agy-dot-symlink-'));
+  t.after(() => rmSync(dotHome, { recursive: true, force: true }));
+  const realDotGemini = join(dotHome, 'dotfiles', '.gemini');
+  writeStepDb(join(realDotGemini, 'antigravity-cli', 'conversations'), 'native.db', 2);
+  symlinkSync(realDotGemini, join(dotHome, '.gemini'), 'junction');
+  const dotScan = await scanLocalUsage({ home: dotHome, expectedEmailHash: expectedHash });
+  assert.deepEqual(dotScan.entries.map((e) => e.source), ['cli', 'cli']);
+  assert.equal(dotScan.complete, true);
+
+  // sourceFilter='orca' must not leak entries re-attributed to 'cli' after migration.
+  const migHome = mkdtempSync(join(tmpdir(), 'agy-src-filter-'));
+  t.after(() => rmSync(migHome, { recursive: true, force: true }));
+  const cliConv = join(migHome, '.gemini', 'antigravity-cli', 'conversations');
+  const orcaConv = join(migHome, 'orca', 'agy-sessions', 'f'.repeat(32), 'conversations');
+  writeStepDb(cliConv, 'orig.db', 2);
+  const migRoots = [
+    { source: 'cli', dir: cliConv },
+    { source: 'orca', rootId: 'f'.repeat(32), dir: orcaConv },
+  ];
+  const initial = await scanLocalUsage({ home: migHome, roots: migRoots });
+  mkdirSync(orcaConv, { recursive: true });
+  writeFileSync(join(orcaConv, 'orig.db'), readFileSync(join(cliConv, 'orig.db')));
+  writeStepDb(orcaConv, 'orig.db', 1);
+  rmSync(join(cliConv, 'orig.db'));
+  const orcaOnly = await scanLocalUsage({ home: migHome, roots: migRoots, sourceFilter: 'orca', fileCache: initial.nextCache });
+  assert.ok(orcaOnly.entries.length > 0);
+  assert.ok(orcaOnly.entries.every((e) => e.source === 'orca'));
 });
 
 test('Orca cross-volume fallback uses the Windows runtime user profile', (t) => {

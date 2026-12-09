@@ -194,14 +194,24 @@ function readEmailFromDesktopAppStorage(filePath) {
   }
 }
 
-function readEmailFromCliTokenFile(home) {
-  const tokPath = join(home, '.gemini', 'jetski-standalone-oauth-token');
-  if (!existsSync(tokPath)) return { email: '', mtimeMs: 0 };
+const NON_OAUTH_HOSTED_AUTH_TYPES = new Set([
+  'gemini-api-key',
+  'agent-platform',
+  'vertex-ai',
+  'api-key',
+]);
+
+export function readEmailFromOAuthTokenFile(tokPath) {
+  if (!tokPath || !existsSync(tokPath)) return { email: '', mtimeMs: 0 };
   try {
     let raw = readFileSync(tokPath, 'utf8').trim();
-    const prefix = 'go-keyring-base64:';
-    if (raw.startsWith(prefix)) {
-      raw = Buffer.from(raw.slice(prefix.length), 'base64').toString('utf8').trim();
+    if (raw.startsWith('go-keyring-base64:')) {
+      raw = Buffer.from(raw.slice('go-keyring-base64:'.length), 'base64').toString('utf8').trim();
+    } else if (raw.startsWith('go-keyring-encoded:')) {
+      const hex = raw.slice('go-keyring-encoded:'.length);
+      if (/^(?:[\da-f]{2})+$/i.test(hex)) {
+        raw = Buffer.from(hex, 'hex').toString('utf8').trim();
+      }
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return { email: '', mtimeMs: 0 };
@@ -212,6 +222,63 @@ function readEmailFromCliTokenFile(home) {
   } catch {
     return { email: '', mtimeMs: 0 };
   }
+}
+
+function readEmailFromCliTokenFile(home) {
+  const candidates = [
+    join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    join(home, '.gemini', 'jetski-standalone-oauth-token'),
+  ];
+  let best = { email: '', mtimeMs: 0 };
+  for (const tokPath of candidates) {
+    const res = readEmailFromOAuthTokenFile(tokPath);
+    if (res.email && res.mtimeMs >= best.mtimeMs) {
+      best = res;
+    }
+  }
+  return best;
+}
+
+/**
+ * Inspects a hosted frontend's app-data directory (`dirname(conversationsDir)`) strictly read-only
+ * to determine whether its conversations use non-subscription API keys or a locally verifiable
+ * Google OAuth token (e.g. T3 Code per-instance `antigravity-oauth-token`/`acp_token.json`,
+ * Orca file-storage slot copies, or standalone ACP profiles). Never invokes OS Keychain prompts.
+ */
+export function inspectHostedRootAuth(conversationsDir) {
+  if (!conversationsDir) return { kind: 'unverified', authType: '', emailHash: null };
+  const appDataDir = dirname(conversationsDir);
+  let authType = '';
+  const settingsPath = join(appDataDir, 'settings.json');
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      const rawType = String(parsed?.auth?.type || '').trim().toLowerCase();
+      if (rawType) {
+        authType = rawType;
+        if (NON_OAUTH_HOSTED_AUTH_TYPES.has(rawType)) {
+          return { kind: 'non-oauth', authType: rawType, emailHash: null };
+        }
+      }
+    } catch {
+      // Ignore malformed settings.json and continue checking token files.
+    }
+  }
+
+  let best = { email: '', mtimeMs: 0 };
+  for (const filename of ['antigravity-oauth-token', 'acp_token.json']) {
+    const res = readEmailFromOAuthTokenFile(join(appDataDir, filename));
+    if (res.email && res.mtimeMs >= best.mtimeMs) {
+      best = res;
+    }
+  }
+  if (best.email) {
+    const emailHash = hashEmailSha256(best.email) || null;
+    if (emailHash) {
+      return { kind: 'oauth', authType: authType || 'oauth', emailHash };
+    }
+  }
+  return { kind: 'unverified', authType, emailHash: null };
 }
 
 async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {

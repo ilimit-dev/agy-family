@@ -271,9 +271,12 @@ test('a different board or changed family account starts a fresh attribution led
   assert.equal(existsSync(ledger), false);
 });
 
-test('CLI and hook confirm current binding before sending the first usage request', async (t) => {
+test('CLI and hook confirm binding before first hosted sync, preserve native coverage, and avoid redundant /auth/me once bound', async (t) => {
   const requests = [];
-  const expectedEmailHash = 'a'.repeat(64);
+  const expectedEmail = 'fixture@family.example';
+  const expectedEmailHash = hashEmailSha256(expectedEmail);
+  const makeJwt = (email) =>
+    `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ email, email_verified: true })).toString('base64url')}.sig`;
   let available = true;
   const server = createServer(async (req, res) => {
     const parts = [];
@@ -295,6 +298,12 @@ test('CLI and hook confirm current binding before sending the first usage reques
     const home = profile(t);
     const cfg = { url: origin, memberId: 'fixture', token: crypto.randomUUID(), expectedEmailHash: '' };
     writeFileSync(join(clientConfigDir(home), 'client.json'), JSON.stringify(cfg));
+    // Place a verified native login token so the bound member reaches `verified` status.
+    mkdirSync(join(home, '.gemini'), { recursive: true });
+    writeFileSync(
+      join(home, '.gemini', 'jetski-standalone-oauth-token'),
+      JSON.stringify({ id_token: makeJwt(expectedEmail) }),
+    );
     const slot = join(home, parentAlias ? 'other-orca-profile' : 'orca', 'agy-sessions', 'c'.repeat(32));
     const hostedDir = join(slot, 'conversations');
     for (const dir of [hostedDir, join(home, '.gemini', 'antigravity', 'conversations')]) {
@@ -312,26 +321,50 @@ test('CLI and hook confirm current binding before sending the first usage reques
       mkdirSync(native, { recursive: true });
       symlinkSync(hostedDir, join(native, 'conversations'), 'junction');
     }
-    requests.length = 0;
-    if (hook) await runCli(home, origin, ['hook-run', 'pre-invocation'], JSON.stringify({ lastUserInput: '/family sync', invocationNum: 0 }));
-    else await runCli(home, origin, ['sync', '--no-probe']);
-    const usage = requests.filter((r) => r.path === '/api/sync');
-    assert.equal(requests[0].path, '/api/auth/me');
-    assert.equal(usage.length, 1);
-    assert.deepEqual(usage[0].body.buckets.map((b) => [b.source, b.steps]), [['desktop', 1]]);
-    assert.equal(usage[0].body.odometer, null);
-    assert.equal(usage[0].body.sessionWatermarks, undefined);
-    assert.equal(usage[0].body.usageThroughAt, undefined);
+
+    // Fail closed if /api/auth/me is unreachable while client is still unbound with local hosted DBs.
     available = false;
     requests.length = 0;
     await assert.rejects(runCli(home, origin, ['sync', '--no-probe']));
     assert.deepEqual(requests.map((r) => r.path), ['/api/auth/me']);
+    available = true;
+
+    // Once /api/auth/me succeeds, client learns the binding before scanning: unverified Orca DB is skipped,
+    // native desktop DB + odometer + usageThroughAt still sync cleanly so coverage and drain-pending never stall.
+    requests.length = 0;
+    const out = hook
+      ? await runCli(home, origin, ['hook-run', 'pre-invocation'], JSON.stringify({ lastUserInput: '/family sync', invocationNum: 0 }))
+      : await runCli(home, origin, ['sync', '--no-probe']);
+    const usage = requests.filter((r) => r.path === '/api/sync');
+    assert.equal(requests[0].path, '/api/auth/me');
+    assert.equal(usage.length, 1);
+    assert.deepEqual(usage[0].body.buckets.map((b) => [b.source, b.steps]), [['desktop', 1]]);
+    assert.equal(usage[0].body.odometer.dbFiles, 1);
+    assert.equal(usage[0].body.odometer.allTimeSteps, 1);
+    assert.equal(typeof usage[0].body.usageThroughAt, 'number');
+    if (!hook) assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+
+    // Subsequent syncs on an already-bound client do not waste an extra /api/auth/me round-trip.
+    available = false;
+    requests.length = 0;
+    await runCli(home, origin, ['sync', '--no-probe']);
+    assert.deepEqual(requests.map((r) => r.path), ['/api/sync']);
     available = true;
   }
   for (const hook of [false, true]) {
     await check(hook, false);
     await check(hook, true);
   }
+
+  // Verify `trust-hosted` CLI toggle persists cleanly to client.json.
+  const toggleHome = profile(t);
+  writeFileSync(join(clientConfigDir(toggleHome), 'client.json'), JSON.stringify({ url: origin, token: 't' }));
+  const onOut = await runCli(toggleHome, origin, ['trust-hosted', 'on']);
+  assert.match(onOut.stdout, /Enabled trustHostedSources/);
+  assert.equal(JSON.parse(readFileSync(join(clientConfigDir(toggleHome), 'client.json'), 'utf8')).trustHostedSources, true);
+  const offOut = await runCli(toggleHome, origin, ['trust-hosted', 'off']);
+  assert.match(offOut.stdout, /Disabled trustHostedSources/);
+  assert.equal(JSON.parse(readFileSync(join(clientConfigDir(toggleHome), 'client.json'), 'utf8')).trustHostedSources, false);
 });
 
 for (const renamed of [false, true]) {

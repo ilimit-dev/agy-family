@@ -52,7 +52,7 @@ import {
 } from '../../core/src/index.mjs';
 import { cancelPendingSync, drainPendingSync, wakePendingSync, withClientSyncLock } from '../src/pending-sync.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, pushClientSync, refreshSyncBinding, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
+import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
 import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
@@ -151,8 +151,9 @@ Overview & Quick Access:
 Join a Family Group (Member):
   agy-family join <agyfam://join?...> [--no-hook]
                                                 Join a Google Family Group board & enable /family in IDE + CLI
-  agy-family sync [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--quiet]
+  agy-family sync [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync local usage and upload personal 5h/weekly quota (Cloud Code, same calls as Cockpit Tools)
+  agy-family trust-hosted [on|off|status]       Allow/disallow unverified Keychain-backed Orca/T3/ACP stores under bound-account mode
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
   agy-family audit                              Inspect the exact last transmitted JSON payload
@@ -361,6 +362,7 @@ async function uploadUsage({
   home = homedir(),
   noProbe = false,
   forceQuota = false,
+  trustHosted = false,
   assertCurrent,
 } = {}) {
   const checkSession = () => {
@@ -376,7 +378,7 @@ async function uploadUsage({
     if (!slot.claimed) return null;
   }
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '' });
-  if (!dryRun && cfg.url && cfg.token) await refreshSyncBinding(cfg, home, deviceId);
+  if (!dryRun && cfg.url && cfg.token) await maybeRefreshSyncBinding(cfg, home, deviceId);
   if (!noProbe) {
     let personal = { captured: false, reason: 'skipped' };
     try {
@@ -426,6 +428,7 @@ async function uploadUsage({
     syncedHashes: prevHashes,
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
+    trustHostedSources: Boolean(trustHosted || cfg.trustHostedSources),
     fullSync: dryRun || fullSync,
     lookbackDays,
     refreshPersonalQuota: false,
@@ -444,6 +447,12 @@ async function uploadUsage({
     console.error(
       `\n[dry-run] Scanned ${scan.scannedDbs} updated + ${scan.cachedDbs} cached DBs -> ${payload.buckets.length} hourly buckets (account: ${stats.accountStatus}, nothing sent).`,
     );
+    if (stats.skippedHostedDbs > 0) {
+      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
+      console.error(
+        `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
+      );
+    }
     return null;
   }
 
@@ -520,6 +529,12 @@ async function uploadUsage({
     console.log(
       `✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
+    if (stats.skippedHostedDbs > 0) {
+      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
+      console.log(
+        `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
+      );
+    }
     if (m.quotaStatus === 'over') {
       const msg =
         m.quotaMode === 'subscription'
@@ -807,6 +822,25 @@ async function main() {
     return;
   }
 
+  if (cmd === 'trust-hosted') {
+    const action = (args[1] || 'status').toLowerCase();
+    const cfg = getOrCreateClientConfig();
+    if (action === 'on' || action === 'enable' || action === 'true') {
+      const next = { ...cfg, trustHostedSources: true };
+      writePrivateJson(clientConfigPath(), next);
+      console.log('✓ Enabled trustHostedSources: Keychain-backed Orca/T3/ACP stores will follow your active account attribution ledger.');
+      return;
+    }
+    if (action === 'off' || action === 'disable' || action === 'false') {
+      const next = { ...cfg, trustHostedSources: false };
+      writePrivateJson(clientConfigPath(), next);
+      console.log('✓ Disabled trustHostedSources: only token-verified hosted stores will be included under bound-account mode.');
+      return;
+    }
+    console.log(`trustHostedSources: ${cfg.trustHostedSources ? 'on' : 'off'}`);
+    return;
+  }
+
   if (cmd === 'sync') {
     const dryRun = args.includes('--dry-run');
     const watch = args.includes('--watch');
@@ -814,6 +848,7 @@ async function main() {
     const quiet = args.includes('--quiet');
     const refreshQuota = args.includes('--refresh-quota') || args.includes('--refresh');
     const noProbe = args.includes('--no-probe');
+    const trustHosted = args.includes('--trust-hosted');
     const daysIdx = args.indexOf('--days');
     const lookbackDays = daysIdx >= 0 ? Number(args[daysIdx + 1]) || 31 : 31;
     if (args.includes('--interval') && !quiet) {
@@ -843,6 +878,7 @@ async function main() {
             lookbackDays,
             noProbe,
             forceQuota: forceProbeNow,
+            trustHosted,
           });
         } catch (err) {
           // If this machine is also syncing master quota, don't fail the whole tick on a revoked member token.

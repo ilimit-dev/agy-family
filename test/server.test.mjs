@@ -4239,9 +4239,20 @@ test('hosted usage retains its source on the board and respects the server accou
   assert.equal(row[header.indexOf('Orca USD')], '0.0000');
   assert.equal(row[header.indexOf('T3 Code USD')], '0.0000');
 
-  // Simulate a client that has not yet received the newly configured binding.
-  const expected = 'a'.repeat(64);
-  await db.run('UPDATE members SET expected_email_hash = ? WHERE id = ?', [expected, member.member.id]);
+  // Simulate a client that has not yet received the newly configured binding (via admin PATCH, which also resets odometers).
+  const expectedEmail = 'fixture@family.example';
+  const patchRes = await call('/api/admin/members/' + member.member.id, {
+    method: 'PATCH',
+    headers: { 'X-Admin-Key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: expectedEmail }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = await patchRes.json();
+  const expectedRow = await db.get('SELECT expected_email_hash FROM members WHERE id = ?', [member.member.id]);
+  const expected = expectedRow.expected_email_hash;
+  assert.ok(patched.accountBound && expected);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_odometers WHERE member_id = ?', [member.member.id])).n, 0);
+
   const stale = await sync({ deviceId: 'second', buckets, account: { emailHash: expected, status: 'unbound' },
     odometer: { dbFiles: 2, allTimeSteps: 2, allTimeTokens: 2_000_000 }, usageThroughAt: hourMs });
   assert.equal(stale.status, 200);
@@ -4249,4 +4260,19 @@ test('hosted usage retains its source on the board and respects the server accou
     const saved = await db.get('SELECT COUNT(*) AS n FROM ' + table + ' WHERE device_id = ?', ['second']);
     assert.equal(saved.n, 0);
   }
+
+  // Once the client verifies its bound account, hosted buckets, odometer, and coverage are accepted cleanly.
+  const verified = await sync({
+    deviceId: 'third',
+    buckets,
+    account: { emailHash: expected, status: 'verified' },
+    odometer: { dbFiles: 3, allTimeSteps: 3, allTimeTokens: 3_000_000 },
+    usageThroughAt: hourMs,
+    syncedAt: hourMs,
+    lookbackDays: 31,
+  });
+  assert.equal(verified.status, 200);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM usage_buckets WHERE device_id = ?', ['third'])).n, 3);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_odometers WHERE device_id = ?', ['third'])).n, 1);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM device_sync_coverage WHERE device_id = ?', ['third'])).n, 1);
 });

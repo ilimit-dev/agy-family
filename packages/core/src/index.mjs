@@ -9,4 +9,5 @@ export * from './quota.mjs';
 export * from './scanner.mjs';
 export * from './sync.mjs';
 export * from './sync-interval.mjs';
+export * from './usage-sources.mjs';
 export * from './wal.mjs';

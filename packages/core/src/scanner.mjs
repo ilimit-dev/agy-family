@@ -5,7 +5,8 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve, win32 } from 'node:path';
+import { basename, dirname, join, resolve, win32 } from 'node:path';
+import { inspectHostedRootAuth, normalizeSha256Hex } from './account.mjs';
 import { parseStepUsageMetadata } from './protobuf.mjs';
 import { isHostedUsageSource } from './usage-sources.mjs';
 import { readSqliteFileWithWal } from './wal.mjs';
@@ -227,6 +228,34 @@ function reconcileOrcaSteps(files, previous, roots) {
   }
 }
 
+function inferHostedSourceFromRealPath(realDir) {
+  const norm = String(realDir || '').replace(/\\/g, '/').toLowerCase();
+  if (/\/agy-sessions\/[a-f0-9]{32}\/conversations(?:\/[^/]+)?$/i.test(norm)) return 'orca';
+  if (/\/antigravity-(?:agy-)?chat\/antigravity-acp\/conversations(?:\/[^/]+)?$/i.test(norm)) return 'orca';
+  if (/\/providers\/antigravity\/[a-f0-9]{64}\/antigravity-acp\/conversations(?:\/[^/]+)?$/i.test(norm)) return 't3code';
+  if (/\/antigravity-acp\/conversations(?:\/[^/]+)?$/i.test(norm)) return 'acp';
+  return null;
+}
+
+export function hasLocalHostedConversationDbs(home = homedir(), opts = {}) {
+  const roots = defaultConversationRoots(home, opts);
+  for (const root of roots) {
+    try {
+      if (!isHostedUsageSource(root.source)) {
+        const inferred = inferHostedSourceFromRealPath(realpathSync.native(root.dir));
+        if (!inferred) continue;
+      }
+      const files = readdirSync(root.dir, { withFileTypes: true });
+      if (files.some((f) => f.name.endsWith('.db') && (f.isFile() || f.isSymbolicLink()))) {
+        return true;
+      }
+    } catch {
+      // Ignore missing or unreadable directories in this fast preflight check.
+    }
+  }
+  return false;
+}
+
 export async function scanLocalUsage({
   home = homedir(),
   roots = null,
@@ -234,6 +263,7 @@ export async function scanLocalUsage({
   reader = null,
   fileCache = null,
   expectedEmailHash = '',
+  trustHostedSources = false,
   forceRead = false,
 } = {}) {
   const activeReader = reader || (await createNodeSqliteReader());
@@ -249,10 +279,11 @@ export async function scanLocalUsage({
     };
   }
 
+  const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   let complete = true;
   let hostedDiscoverySkipped = false;
   function onDiscoveryError() {
-    if (expectedEmailHash) hostedDiscoverySkipped = true;
+    if (cleanExpected) hostedDiscoverySkipped = true;
     else complete = false;
   }
   const targetRoots = roots || defaultConversationRoots(home, { onDiscoveryError });
@@ -262,6 +293,11 @@ export async function scanLocalUsage({
   const entries = [];
   const filesRead = [];
   const summaries = new Map();
+  const seenFileIds = new Set();
+  const skippedHostedFileIds = new Set();
+  const skippedHostedSources = new Set();
+  const verifiedHostedSources = new Set();
+  const unverifiedHostedSources = new Set();
   let scannedDbs = 0;
   let cachedDbs = 0;
   let totalDbFiles = 0;
@@ -269,6 +305,7 @@ export async function scanLocalUsage({
   let skippedHostedDbs = 0;
 
   function recordEntry(entry, session, file) {
+    if (sourceFilter !== 'all' && entry.source !== sourceFilter) return;
     entries.push(entry);
     let summary = summaries.get(session);
     if (!summary) {
@@ -282,37 +319,38 @@ export async function scanLocalUsage({
   }
 
   // Classify physical directories before applying the source or account filter.
-  // A shared inode reached through a native alias must retain its hosted restrictions.
+  // A shared inode or symlink pointing to a hosted frontend store retains its hosted classification,
+  // while benign symlinks (e.g. dotfile managers or macOS /tmp -> /private/tmp) stay native.
   const physicalRoots = new Map();
-  let physicalHome;
   function rootError(err, source) {
     if (err.code === 'ENOENT') return;
-    if (expectedEmailHash && isHostedUsageSource(source)) hostedDiscoverySkipped = true;
+    if (cleanExpected && isHostedUsageSource(source)) hostedDiscoverySkipped = true;
     else if (sourceFilter === 'all' || sourceFilter === source) complete = false;
   }
   for (const root of targetRoots) {
     try {
-      // Resolve the entire native path relative to the real home. A link or junction
-      // at any level below home can lead to an undiscovered, separately signed-in store.
-      if (expectedEmailHash && !isHostedUsageSource(root.source)) {
-        physicalHome ??= realpathSync.native(home);
-        const expectedDir = resolve(physicalHome, relative(home, root.dir));
-        if (relative(expectedDir, realpathSync.native(root.dir)) !== '') {
-          hostedDiscoverySkipped = true;
-          continue;
-        }
-      }
-      const directory = statSync(root.dir, { bigint: true });
-      const id = directory.ino ? directory.dev + ':' + directory.ino : realpathSync.native(root.dir);
+      const realDir = realpathSync.native(root.dir);
+      const inferredHosted = !isHostedUsageSource(root.source)
+        ? inferHostedSourceFromRealPath(realDir)
+        : null;
+      const effectiveRoot = inferredHosted ? { ...root, source: inferredHosted, dir: realDir } : root;
+      const directory = statSync(effectiveRoot.dir, { bigint: true });
+      const id = directory.ino ? directory.dev + ':' + directory.ino : realDir;
       const existing = physicalRoots.get(id);
-      if (!existing || (!isHostedUsageSource(existing.source) && isHostedUsageSource(root.source))) {
-        physicalRoots.set(id, root);
+      if (!existing || (!isHostedUsageSource(existing.source) && isHostedUsageSource(effectiveRoot.source))) {
+        physicalRoots.set(id, effectiveRoot);
       }
     } catch (err) {
       rootError(err, root.source);
     }
   }
-  for (const { source, dir, rootId = '' } of physicalRoots.values()) {
+
+  // Evaluate hosted roots before native roots so hardlinked/aliased hosted DBs cannot leak into native scans.
+  const orderedRoots = [...physicalRoots.values()].sort(
+    (a, b) => Number(isHostedUsageSource(b.source)) - Number(isHostedUsageSource(a.source)),
+  );
+
+  for (const { source, dir, rootId = '' } of orderedRoots) {
     if (sourceFilter !== 'all' && source !== sourceFilter) continue;
     let filenames = [];
     try {
@@ -320,11 +358,8 @@ export async function scanLocalUsage({
       const names = new Set(files.map((file) => file.name));
       for (const file of files) {
         if (!file.name.endsWith('.db')) continue;
-        if (expectedEmailHash && file.isSymbolicLink()) {
-          hostedDiscoverySkipped = true;
-          continue;
-        }
-        if (isHostedUsageSource(source) && !file.isFile()) continue;
+        if (!file.isFile() && !file.isSymbolicLink()) continue;
+        if (isHostedUsageSource(source) && file.isSymbolicLink()) continue;
         // A staged Orca migration still has its original database in another root.
         if (source === 'orca' && names.has(file.name + '.migrating')) continue;
         filenames.push(file.name);
@@ -334,27 +369,76 @@ export async function scanLocalUsage({
       rootError(err, source);
       continue;
     }
-    // Hosted sessions can switch accounts without changing the DB. Current login is
-    // insufficient to attribute historical steps, including cached ones, to a bound account.
-    if (expectedEmailHash && isHostedUsageSource(source)) {
-      skippedHostedDbs += filenames.length;
-      continue;
+
+    if (cleanExpected && isHostedUsageSource(source)) {
+      const rootAuth = inspectHostedRootAuth(dir);
+      const recordSkippedFileIds = () => {
+        for (const file of filenames) {
+          try {
+            const st = statSync(join(dir, file), { bigint: true });
+            const fid = st.ino ? `${st.dev}:${st.ino}` : realpathSync.native(join(dir, file));
+            skippedHostedFileIds.add(fid);
+          } catch {
+            // Ignore transient disappearance.
+          }
+        }
+      };
+      if (rootAuth.kind === 'non-oauth') {
+        // Explicit API key / Agent Platform profile: never part of the Google Family subscription pool.
+        recordSkippedFileIds();
+        continue;
+      }
+      if (rootAuth.kind === 'oauth') {
+        if (rootAuth.emailHash !== cleanExpected) {
+          // Verified to belong to a different Google account.
+          recordSkippedFileIds();
+          continue;
+        }
+        verifiedHostedSources.add(source);
+      } else if (trustHostedSources) {
+        // Keychain-backed hosted store explicitly opted in by the user; filtered via account-ledger.
+        unverifiedHostedSources.add(source);
+      } else {
+        // Unverified hosted store under bound mode: skip safely without stalling native coverage/odometer.
+        if (filenames.length > 0) {
+          skippedHostedDbs += filenames.length;
+          skippedHostedSources.add(source);
+          recordSkippedFileIds();
+        }
+        continue;
+      }
     }
-    totalDbFiles += filenames.length;
 
     for (const file of filenames) {
       const fullPath = join(dir, file);
       let stat;
+      let fileId = fullPath;
       try {
         stat = statSync(fullPath);
-        if (expectedEmailHash && stat.nlink > 1) {
-          hostedDiscoverySkipped = true;
-          continue;
+        const biStat = statSync(fullPath, { bigint: true });
+        fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
+        if (!isHostedUsageSource(source) && cleanExpected && !trustHostedSources) {
+          if (skippedHostedFileIds.has(fileId)) continue;
+          const realFile = realpathSync.native(fullPath);
+          const inferredFileHosted = inferHostedSourceFromRealPath(realFile);
+          if (inferredFileHosted) {
+            const fileAuth = inspectHostedRootAuth(dirname(realFile));
+            if (fileAuth.kind !== 'oauth' || fileAuth.emailHash !== cleanExpected) {
+              if (fileAuth.kind === 'unverified') {
+                skippedHostedDbs += 1;
+                skippedHostedSources.add(inferredFileHosted);
+              }
+              continue;
+            }
+          }
         }
       } catch {
         complete = false;
         continue;
       }
+      if (seenFileIds.has(fileId)) continue;
+      seenFileIds.add(fileId);
+      totalDbFiles += 1;
 
       let walMtimeMs = 0;
       let walSize = 0;
@@ -397,7 +481,7 @@ export async function scanLocalUsage({
           if (parsed) {
             dbEntries.push(parsed);
             if (source === 'orca' || source === 'cli' || source === 'desktop') {
-              fingerprints.push(createHash('sha256').update(blob).digest('hex'));
+              fingerprints.push(createHash('sha256').update(blob).digest('base64url').slice(0, 22));
             }
           }
         }
@@ -437,11 +521,17 @@ export async function scanLocalUsage({
     allTimeTokens += (Number(e.input) || 0) + (Number(e.output) || 0) + (Number(e.cacheRead) || 0);
   }
 
+  // A source is exclusively token-verified only if none of its scanned roots relied on unverified trust.
+  const pureVerifiedHostedSources = [...verifiedHostedSources].filter((src) => !unverifiedHostedSources.has(src));
+
   return {
     supported: true,
     readFailed: !complete,
-    complete: complete && !hostedDiscoverySkipped && skippedHostedDbs === 0 && readableRoots > 0 && sourceFilter === 'all',
+    complete: complete && readableRoots > 0 && sourceFilter === 'all',
+    hostedDiscoverySkipped,
     skippedHostedDbs,
+    skippedHostedSources: [...skippedHostedSources].sort(),
+    verifiedHostedSources: pureVerifiedHostedSources.sort(),
     reader: activeReader.name,
     entries,
     scannedDbs,

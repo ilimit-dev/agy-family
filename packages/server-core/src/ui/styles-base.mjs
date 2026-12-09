@@ -454,11 +454,16 @@ export const STYLES_BASE = `  :root {
     display: inline-flex;
     align-items: center;
     height: 30px;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
     padding: 2px;
     border-radius: var(--r-md);
     background: var(--surface-strong);
     gap: 1px;
   }
+  .seg-group::-webkit-scrollbar { display: none; }
   .seg-group button {
     position: relative;
     display: inline-flex;
@@ -466,6 +471,7 @@ export const STYLES_BASE = `  :root {
     justify-content: center;
     gap: 5px;
     height: 100%;
+    flex-shrink: 0;
     border: none;
     background: transparent;
     color: var(--body);
@@ -478,6 +484,7 @@ export const STYLES_BASE = `  :root {
     line-height: 1;
     transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
   }
+  .seg-group button[hidden] { display: none; }
   .panel-head .seg-group {
     height: 26px;
     margin-left: auto;

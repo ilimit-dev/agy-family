@@ -30,7 +30,7 @@ import {
 import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { cancelPendingSync, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
-import { assertCurrentClient, clientConfigDir, joinFamilyBoard, pushClientSync, refreshSyncBinding, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
+import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
 import {
   checkPreInvocationVersionReminder,
   formatInlineVersionNotice,
@@ -1002,7 +1002,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const lastResPath = join(dir, 'last-result.json');
 
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
-  await refreshSyncBinding(cfg, home, deviceId, fetchFn);
+  await maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn);
   const cache = readJsonSafe(scanCachePath);
   const prevHashes = readJsonSafe(syncedHashesPath);
   const prevLedger = readJsonSafe(accountLedgerPath);
@@ -1016,6 +1016,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     syncedHashes: prevHashes,
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
+    trustHostedSources: Boolean(cfg.trustHostedSources),
     fullSync,
     lookbackDays,
     forcePersonalQuota: true,
