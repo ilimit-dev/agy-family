@@ -31,7 +31,7 @@ import {
 import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { cancelPendingSync, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
-import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
+import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
 import {
   checkPreInvocationVersionReminder,
   formatInlineVersionNotice,
@@ -956,7 +956,7 @@ export async function handlePreInvocation(
         ? `\n\n🔒 **客户端锁定生效中**：${m.lock.source === 'manual' ? '管理员已手动锁定' : '已触发超额自动锁定'}${m.lock.reason ? `（${sanitizeMdInline(m.lock.reason, 120)}）` : ''}。`
         : '';
       return buildZeroTokenMarkdownResponse(
-        `✅ 同步完成（${cmd.fullSync ? '全量' : '增量'} \`${numSafe(res?.acceptedBuckets)}\` 桶）· **${sanitizeMdInline(m.name || cfg.memberName || '本人', 40)}**${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}`,
+        `✅ 同步完成（${cmd.fullSync ? '全量' : '增量'} \`${numSafe(res?.acceptedBuckets)}\` 桶）· **${sanitizeMdInline(m.name || cfg.memberName || '本人', 40)}**${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount) : ''}`,
       );
     } catch (err) {
       if (isVersionBlockedError(err)) {

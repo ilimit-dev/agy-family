@@ -52,7 +52,7 @@ import {
 } from '../../core/src/index.mjs';
 import { cancelPendingSync, drainPendingSync, wakePendingSync, withClientSyncLock } from '../src/pending-sync.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
+import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
 import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
@@ -507,6 +507,7 @@ async function uploadUsage({
   }
 
   if (!quiet) {
+    if (res.expiredBucketCount) console.warn(expiredUsageNotice(res.expiredBucketCount));
     const m = res.member || {};
     const verNotice = formatCliVersionNotice({
       localVersion: CLI_VERSION,
@@ -1379,6 +1380,7 @@ async function main() {
       }
     }
     const lastResStatus = readJsonSafe(lastResultPath());
+    if (lastResStatus?.expiredBucketCount) console.warn(expiredUsageNotice(lastResStatus.expiredBucketCount));
     const statusVerNotice = formatCliVersionNotice({
       localVersion: CLI_VERSION,
       serverVersion: board.serverVersion || lastResStatus?.serverVersion || '',
@@ -1396,6 +1398,7 @@ async function main() {
       'client.json',
       'synced-hashes.json',
       'pending-buckets.json',
+      'expired-buckets.json',
       'account-ledger.json',
       'last-result.json',
       'last-payload.json',
@@ -1418,6 +1421,7 @@ async function main() {
       'client.json',
       'synced-hashes.json',
       'pending-buckets.json',
+      'expired-buckets.json',
       'account-ledger.json',
       'last-result.json',
       'last-payload.json',

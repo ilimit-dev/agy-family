@@ -515,3 +515,58 @@ test('saved usage stays scoped to the original binding, member and device', asyn
     }
   }
 });
+
+test('legacy unbound hosted usage cannot replay after binding to the same active email', async t => {
+  const home = profile(t);
+  const dir = clientConfigDir(home);
+  const hash = hashEmailSha256('fixture@family.test');
+  const cfg = { url: 'https://board.test', token: 'fixture', memberId: 'one', joinedAt: 1, expectedEmailHash: hash };
+  const previous = { deviceId: 'device', syncedAt: 5, account: { status: 'unbound', emailHash: hash },
+    buckets: [{ hourMs: Date.now(), source: 'orca', model: 'fixture', inputTokens: 101, steps: 1 }] };
+  writeFileSync(join(dir, 'last-payload.json'), JSON.stringify(previous));
+  writeFileSync(join(dir, 'last-result.json'), JSON.stringify({ blockedByMinVersion: true, versionBlockedAt: 6 }));
+  const payload = { ...previous, account: { status: 'verified', emailHash: hash }, buckets: [] };
+  await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: async (_, opts) => {
+    assert.deepEqual(JSON.parse(opts.body).buckets, []);
+    return Response.json({ ok: true, acceptedBuckets: 0 });
+  } });
+});
+
+test('manual recovery preserves the largest seen counters and archives only expired rejected buckets', async t => {
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.port;
+  const admin = { url, adminKey: 'fixture' };
+  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+  await joinFamilyBoard(member.inviteUri, { home });
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now() - 60000;
+  function session(name, rows) {
+    const sqlite = new DatabaseSync(join(dir, name));
+    sqlite.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    for (const [tsMs, input] of rows) sqlite.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs, input }));
+    sqlite.close();
+  }
+  session('keep.db', [[now - 401 * 24 * HOUR_MS, 99], [now, 103]]);
+  session('pruned.db', [[now, 207]]);
+  const floor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
+  await floor('9.0.0');
+  await assert.rejects(runCli(home, url, ['sync', '--no-probe', '--days', '500']), /agy-family update/);
+  rmSync(join(dir, 'pruned.db'));
+  await floor('0.1.0');
+  const restored = await runCli(home, url, ['sync', '--no-probe']);
+  assert.match(restored.stderr, /1 个小时桶.*400 天.*未能补传/);
+  assert.deepEqual({ ...await server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets') }, { input: 310, steps: 2 });
+  const state = clientConfigDir(home);
+  assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
+  const archived = JSON.parse(readFileSync(join(state, 'expired-buckets.json')));
+  assert.deepEqual(archived.buckets.map(b => b.inputTokens), [99]);
+  await runCli(home, url, ['sync', '--no-probe', '--days', '500']);
+  const last = JSON.parse(readFileSync(join(state, 'last-payload.json')));
+  assert.ok(last.buckets.every(b => b.hourMs > now - 400 * 24 * HOUR_MS));
+  const result = JSON.parse(readFileSync(join(state, 'last-result.json')));
+  assert.equal(result.expiredBucketCount, 1);
+  assert.equal(result.usageSyncComplete, true);
+});

@@ -8,6 +8,7 @@ import { estimateUsageUsd } from './pricing.mjs';
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DEFAULT_LOOKBACK_DAYS = 31;
+export const MAX_BUCKET_AGE_MS = 400 * 24 * HOUR_MS;
 export const MAX_BUCKETS_PER_SYNC = 1000;
 
 export function toHourBucketMs(ts) {

@@ -2,7 +2,7 @@
 
 import { isHostedUsageSource, normalizeUsageSource } from '../../../core/src/usage-sources.mjs';
 
-import { MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
+import { MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
 import { estimateUsageUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
@@ -202,8 +202,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const blockedVersion = safeVersion(incomingClientVer);
       // Keep device state independent of audit retention and six-hour alert deduplication.
       // At most eight unregistered IDs can occupy observation slots for this member.
-      const write = await db.run(`INSERT INTO device_version_state (member_id, device_id, blocked_version, blocked_at)
-        SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+      const write = await db.run(`INSERT INTO device_version_state (member_id, device_id, blocked_version, blocked_at, block_revision)
+        SELECT ?1, ?2, ?3, ?4, 1 WHERE EXISTS (
           SELECT 1 FROM device_version_state WHERE member_id=?1 AND device_id=?2
         ) OR EXISTS (
           SELECT 1 FROM member_devices WHERE member_id=?1 AND device_id=?2
@@ -300,7 +300,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     const maxAllowedTs = now + 24 * 60 * 60 * 1000;
-    const minAllowedTs = now - 400 * 24 * 60 * 60 * 1000;
+    const minAllowedTs = now - MAX_BUCKET_AGE_MS;
     const normalizedBuckets = [];
     const unknownModelsSeen = new Set();
     const rateCheckOpts = {
@@ -1071,18 +1071,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       fetchFn,
     });
 
-    // The legacy uploader filled intermediate batches and only attached snapshot metadata to its last batch.
+    // Legacy uploaders withhold coverage after any incomplete ACK, even on their final batch.
     const finalBatch = body.incompleteSync === undefined
-      ? buckets.length < MAX_BUCKETS_PER_SYNC || Object.hasOwn(body, 'odometer') || Object.hasOwn(body, 'usageThroughAt')
+      ? usageThroughAt !== null
       : body.incompleteSync === false;
     const version = safeVersion(clientVersion);
-    if (version && observation && version !== observation.success_version && finalBatch &&
+    if (version && observation && finalBatch &&
         !unverifiedHostedTotals && accountStatus !== 'mismatch' && !integrityBlockedCount && accepted === buckets.length) {
       // Compare the observed revision as well as time: two requests can start in the same millisecond.
       await db.run(`INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
         VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
           success_version=excluded.success_version, success_at=excluded.success_at
-        WHERE block_revision=? AND excluded.success_at >= MAX(COALESCE(blocked_at,0), COALESCE(success_at,0))`,
+        WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
+          AND excluded.success_at >= COALESCE(success_at,0)`,
         [member.id, deviceId, version, now, observation.block_revision ?? 0]);
     }
     return jsonRes({

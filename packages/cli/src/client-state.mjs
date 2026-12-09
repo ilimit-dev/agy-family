@@ -83,7 +83,7 @@ export async function joinFamilyBoard(rawInvite, { home = homedir(), now = Date.
   };
   if (!sameMember || previousBinding !== identity.expectedEmailHash) {
     cancelPendingSync(home);
-    for (const file of ['sync-schedule.json', 'account-ledger.json', 'synced-hashes.json', 'pending-buckets.json', 'last-payload.json', 'last-result.json', 'last-reminder.json', 'last-version-reminder.json']) {
+    for (const file of ['sync-schedule.json', 'account-ledger.json', 'synced-hashes.json', 'pending-buckets.json', 'expired-buckets.json', 'last-payload.json', 'last-result.json', 'last-reminder.json', 'last-version-reminder.json']) {
       rmSync(join(dir, file), { force: true });
     }
   }
@@ -130,6 +130,10 @@ export async function maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn) {
   await refreshSyncBinding(cfg, home, deviceId, fetchFn);
 }
 
+export function expiredUsageNotice(count) {
+  return count > 0 ? `有 ${count} 个小时桶超出服务端 400 天接收期限，未能补传。已保存在本机 ~/.config/agy-family/expired-buckets.json。` : '';
+}
+
 export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent }) {
   const dir = clientConfigDir(home);
   const path = join(dir, 'synced-hashes.json');
@@ -138,13 +142,17 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fet
   const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
   const saved = readJsonSafe(pendingPath);
   const payloadPath = join(dir, 'last-payload.json');
+  const archivePath = join(dir, 'expired-buckets.json');
+  const archive = readJsonSafe(archivePath);
+  const expired = new Map((archive?.scope === scope ? archive.buckets : []).map(b => [bucketKey(b), b]));
   const pending = new Map();
   if (!saved) {
     // Upgrade from a CLI that retained its last payload and individual ACK hashes.
     const last = readJsonSafe(join(dir, 'last-result.json'));
     if (last?.blockedByMinVersion && cfg.memberId && (!last.member?.id || last.member.id === cfg.memberId)) {
       const previous = readJsonSafe(payloadPath);
-      const sameBinding = binding ? previous?.account?.emailHash === binding : previous?.account?.status === 'unbound';
+      const sameBinding = binding ? previous?.account?.status === 'verified' && previous.account.emailHash === binding
+        : previous?.account?.status === 'unbound';
       if (previous?.deviceId === payload.deviceId && sameBinding && previous.syncedAt >= cfg.joinedAt &&
           previous.syncedAt <= last.versionBlockedAt && Array.isArray(previous.buckets)) {
         const ack = readJsonSafe(path) || {};
@@ -157,8 +165,21 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fet
   if (saved?.scope === scope) {
     for (const bucket of saved.buckets) pending.set(bucketKey(bucket), bucket);
   }
-  // A current scan supersedes older cumulative totals for the same bucket.
-  for (const bucket of payload.buckets) pending.set(bucketKey(bucket), bucket);
+  // Shrinking local history must not erase a cumulative counter awaiting its first ACK.
+  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)));
+  for (const bucket of fresh) {
+    const key = bucketKey(bucket);
+    const previous = pending.get(key);
+    if (!previous) pending.set(key, bucket);
+    else {
+      const merged = { ...bucket };
+      for (const field of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'thinkingTokens', 'steps', 'estUsd']) {
+        if (previous[field] > (bucket[field] ?? 0)) merged[field] = previous[field];
+      }
+      pending.set(key, merged);
+    }
+  }
+  for (const key of expired.keys()) pending.delete(key);
   const checkpoint = () => {
     if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);
     else rmSync(pendingPath, { force: true });
@@ -168,8 +189,9 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fet
 
   // Only replay previously attributed usage under the same verified binding.
   const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
-  const deferred = !canReplay && pending.size > payload.buckets.length;
-  const outgoing = { ...payload, buckets: canReplay ? [...pending.values()] : payload.buckets };
+  const deferred = !canReplay && (pending.size > fresh.length ||
+    fresh.some(b => bucketFingerprint(b) !== bucketFingerprint(pending.get(bucketKey(b)))));
+  const outgoing = { ...payload, buckets: canReplay ? [...pending.values()] : fresh };
   if (deferred) {
     delete outgoing.usageThroughAt;
     outgoing.incompleteSync = true;
@@ -177,13 +199,25 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fet
   writeJsonAtomic(payloadPath, outgoing, 0o600);
   const confirmed = { ...nextSyncedHashes };
   for (const key of pending.keys()) delete confirmed[key];
+  for (const key of expired.keys()) delete confirmed[key];
   const result = await pushSyncPayload({
     url: cfg.url, token: cfg.token, payload: outgoing, fetchFn, assertCurrent,
-    onBatchAccepted(batch) {
+    onBatchAccepted(batch, terminal) {
       for (const bucket of batch) {
         const key = bucketKey(bucket);
-        confirmed[key] = bucketFingerprint(bucket);
-        pending.delete(key);
+        // The ACK covers the current scan as well when we uploaded larger journaled totals.
+        const acknowledged = bucketFingerprint(bucket);
+        confirmed[key] = nextSyncedHashes[key] ?? acknowledged;
+        if (bucketFingerprint(pending.get(key)) === acknowledged) pending.delete(key);
+      }
+      if (terminal.length) {
+        for (const b of terminal) {
+          const key = bucketKey(b);
+          expired.set(key, pending.get(key));
+          pending.delete(key);
+        }
+        // Archive before removing from the retry journal. A crash can only replay an idempotent checkpoint.
+        writeJsonAtomic(archivePath, { scope, buckets: [...expired.values()] }, 0o600);
       }
       writeJsonAtomic(path, confirmed, 0o600);
       checkpoint();
@@ -191,6 +225,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fet
   });
   return {
     ...result,
+    expiredBucketCount: expired.size,
     usageSyncComplete: Boolean(outgoing.usageThroughAt && !pending.size && !result.integrityBlocked &&
       result.acceptedBuckets === outgoing.buckets.length &&
       (result.usageThroughAt === undefined || result.usageThroughAt !== null)),

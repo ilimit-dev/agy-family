@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKETS_PER_SYNC } from './buckets.mjs';
+import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from './buckets.mjs';
 import {
   applyAccountAttributionFilter,
   detectLocalActiveAccountHash,
@@ -365,12 +365,21 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
         }
         confirmed = acceptedBucketIndexes.map((i) => batch[i]);
       }
+      // Only explicitly unaccepted buckets outside both clocks' retention window are terminal.
+      // Count-only mixed ACKs from older boards remain ambiguous.
+      let expired = [];
+      if (Number.isSafeInteger(result.syncedAt) && result.acceptedBuckets < batch.length &&
+          (!result.acceptedBuckets || Array.isArray(acceptedBucketIndexes))) {
+        const cutoff = Math.min(Date.now(), result.syncedAt) - MAX_BUCKET_AGE_MS;
+        const accepted = new Set(confirmed);
+        expired = batch.filter(b => !accepted.has(b) && Number.isSafeInteger(b?.hourMs) && b.hourMs < cutoff);
+      }
       if (usageThroughAt && result.integrityBlocked) {
         const blocked = Array.isArray(integrityBlockedBucketIndexes) ? new Set(integrityBlockedBucketIndexes.map((i) => batch[i])) : null;
         confirmed = blocked ? confirmed.filter((b) => !blocked.has(b)) : [];
       }
       assertCurrent?.();
-      await onBatchAccepted(confirmed);
+      await onBatchAccepted(confirmed, expired);
     }
     if (last || result.pausedByAccountMismatch) {
       return { ...result, acceptedBuckets, integrityBlocked, masterQuotaUpdated };
