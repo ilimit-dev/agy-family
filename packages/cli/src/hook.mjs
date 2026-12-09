@@ -1027,7 +1027,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
 
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent: () => assertCurrentClient(cfg, home) });
+    res = await pushClientSync({ cfg, payload, nextSyncedHashes, previousCache: cache, currentCache: scan.nextCache, home, fetchFn, assertCurrent: () => assertCurrentClient(cfg, home) });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, err });

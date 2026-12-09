@@ -569,4 +569,33 @@ test('manual recovery preserves the largest seen counters and archives only expi
   const result = JSON.parse(readFileSync(join(state, 'last-result.json')));
   assert.equal(result.expiredBucketCount, 1);
   assert.equal(result.usageSyncComplete, true);
+
+  // Each command uses a new CLI process. The server already owns 310 while the scan sees 103.
+  session('increment.db', [[now, 5]]);
+  const totals = () => server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets');
+  const check = async (input, steps, flags = []) => {
+    await runCli(home, url, ['sync', '--no-probe', ...flags]);
+    assert.deepEqual({ ...await totals() }, { input, steps });
+    const ack = JSON.parse(readFileSync(join(state, 'last-result.json')));
+    assert.equal(ack.integrityBlocked, 0);
+    assert.equal(ack.usageSyncComplete, true);
+    assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
+  };
+  await check(315, 3);
+  await check(315, 3, ['--full']);
+  session('pruned.db', [[now, 207]]); // Restoring the same historical observation must not bill it twice.
+  await check(315, 3);
+  for (const name of ['keep.db', 'increment.db', 'pruned.db']) rmSync(join(dir, name));
+  session('another-hour.db', [[now - 3 * HOUR_MS, 400]]);
+  await check(715, 4);
+  await check(715, 4, ['--full']);
+
+  // A separate member on this same machine has no claim to the replay adjustment.
+  const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other' } });
+  await joinFamilyBoard(other.inviteUri, { home });
+  session('new-member.db', [[now, 5]]);
+  await runCli(home, url, ['sync', '--no-probe']);
+  const otherHour = await server.db.get('SELECT input_tokens,steps FROM usage_buckets WHERE member_id=? AND bucket_hour_ms=?',
+    [other.member.id, Math.floor(now / HOUR_MS) * HOUR_MS]);
+  assert.deepEqual({ ...otherHour }, { input_tokens: 5, steps: 1 });
 });

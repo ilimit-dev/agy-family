@@ -465,7 +465,7 @@ async function uploadUsage({
   }
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, home, assertCurrent: checkSession });
+    res = await pushClientSync({ cfg, payload, nextSyncedHashes, previousCache: cache, currentCache: scan.nextCache, home, assertCurrent: checkSession });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, err });
@@ -1398,6 +1398,7 @@ async function main() {
       'client.json',
       'synced-hashes.json',
       'pending-buckets.json',
+      'replay-totals.json',
       'expired-buckets.json',
       'account-ledger.json',
       'last-result.json',
@@ -1421,6 +1422,7 @@ async function main() {
       'client.json',
       'synced-hashes.json',
       'pending-buckets.json',
+      'replay-totals.json',
       'expired-buckets.json',
       'account-ledger.json',
       'last-result.json',
