@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+owner=/etc/agy-family/.managed-uid
+if [ "$1" = purge ] && [ -f "$owner" ]; then
+  rm -rf /var/lib/agy-family /usr/lib/agy-family/versions
+  rmdir /usr/lib/agy-family 2>/dev/null || true
+  if [ "$(id -u agy-family 2>/dev/null || true)" = "$(cat "$owner")" ]; then deluser --system agy-family; fi
+  rm -f "$owner"
+  rmdir /etc/agy-family 2>/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi

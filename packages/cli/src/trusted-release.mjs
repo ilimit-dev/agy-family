@@ -214,7 +214,7 @@ export class TestReleaseVerifier {
 
 // Limit both declared and decoded bytes. Breaking stream iteration cancels the response.
 async function download(url, limit) {
-  const response = await fetch(url, {cache:'no-store'});
+  const response = await fetch(url, {cache:'no-store', signal:AbortSignal.timeout(60000)});
   const length = response.headers.get('content-length');
   if (!response.ok || (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))) {
     await response.body?.cancel();
