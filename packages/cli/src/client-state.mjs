@@ -8,7 +8,7 @@ import {
   hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, sameBoardUrl,
 } from '../../core/src/index.mjs';
 
-import { advanceReplayFloor, reconcileReplayTotals } from './replay-totals.mjs';
+import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
 import { cancelPendingSync, pendingScope } from './pending-sync.mjs';
 
 export function clientConfigDir(home = homedir()) {
@@ -132,11 +132,15 @@ export async function maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn) {
   await refreshSyncBinding(cfg, home, deviceId, fetchFn);
 }
 
+export function recoveryLimitNotice(count) {
+  return count > 0 ? `有 ${count} 个历史小时桶缺少可核实的逐步记录，只能确认累计用量下限，无法确定重叠部分。` : '';
+}
+
 export function expiredUsageNotice(count) {
   return count > 0 ? `有 ${count} 个小时桶超出服务端 400 天接收期限，未能补传。已保存在本机 ~/.config/agy-family/expired-buckets.json。` : '';
 }
 
-export async function pushClientSync({ cfg, payload, nextSyncedHashes, previousCache, currentCache, home, fetchFn, assertCurrent }) {
+export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent }) {
   const dir = clientConfigDir(home);
   const path = join(dir, 'synced-hashes.json');
   const pendingPath = join(dir, 'pending-buckets.json');
@@ -174,10 +178,13 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, previousC
   const basisPath = join(dir, 'replay-totals.json');
   const savedBasis = readJsonSafe(basisPath);
   const bases = savedBasis?.scope === scope ? savedBasis.buckets : {};
+  const saveBasis = () => {
+    if (Object.keys(bases).length) writeJsonAtomic(basisPath, { scope, buckets: bases }, 0o600);
+    else rmSync(basisPath, { force: true });
+  };
   assertCurrent?.();
-  if (reconcileReplayTotals(fresh, pending, bases, previousCache, currentCache, nextSyncedHashes, canReplay)) {
-    writeJsonAtomic(basisPath, { scope, buckets: bases }, 0o600);
-  }
+  const pruned = pruneReplayRecords(bases);
+  if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, canReplay) || pruned || (savedBasis && savedBasis.scope !== scope)) saveBasis();
   const checkpoint = () => {
     if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);
     else rmSync(pendingPath, { force: true });
@@ -196,35 +203,48 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, previousC
   const confirmed = { ...nextSyncedHashes };
   for (const key of pending.keys()) delete confirmed[key];
   for (const key of expired.keys()) delete confirmed[key];
-  const result = await pushSyncPayload({
-    url: cfg.url, token: cfg.token, payload: outgoing, fetchFn, assertCurrent,
-    onBatchAccepted(batch, terminal) {
-      let floorChanged = false;
-      for (const bucket of batch) {
-        const key = bucketKey(bucket);
-        // The ACK covers the current scan as well when we uploaded larger journaled totals.
-        const acknowledged = bucketFingerprint(bucket);
-        if (advanceReplayFloor(bases[key], bucket)) floorChanged = true;
-        confirmed[key] = nextSyncedHashes[key] ?? acknowledged;
-        if (bucketFingerprint(pending.get(key)) === acknowledged) pending.delete(key);
-      }
-      if (terminal.length) {
-        for (const b of terminal) {
-          const key = bucketKey(b);
-          expired.set(key, pending.get(key));
-          pending.delete(key);
+  let result;
+  try {
+    result = await pushSyncPayload({
+      url: cfg.url, token: cfg.token, payload: outgoing, fetchFn, assertCurrent,
+      onBatchAccepted(batch, terminal) {
+        let receiptChanged = false;
+        for (const bucket of batch) {
+          const key = bucketKey(bucket);
+          // The ACK covers the current scan as well when we uploaded larger journaled totals.
+          const acknowledged = bucketFingerprint(bucket);
+          if (canReplay && bases[key] && !bases[key].retain && bucketFingerprint(pending.get(key)) === acknowledged) {
+            delete bases[key];
+            receiptChanged = true;
+          }
+          confirmed[key] = nextSyncedHashes[key] ?? acknowledged;
+          if (bucketFingerprint(pending.get(key)) === acknowledged) pending.delete(key);
         }
-        // Archive before removing from the retry journal. A crash can only replay an idempotent checkpoint.
-        writeJsonAtomic(archivePath, { scope, buckets: [...expired.values()] }, 0o600);
-      }
-      if (floorChanged) writeJsonAtomic(basisPath, { scope, buckets: bases }, 0o600);
-      writeJsonAtomic(path, confirmed, 0o600);
-      checkpoint();
-    },
-  });
+        if (terminal.length) {
+          for (const b of terminal) {
+            const key = bucketKey(b);
+            expired.set(key, pending.get(key));
+            if (bases[key]) { delete bases[key]; receiptChanged = true; }
+            pending.delete(key);
+          }
+          // Archive before removing from the retry journal. A crash can only replay an idempotent checkpoint.
+          writeJsonAtomic(archivePath, { scope, buckets: [...expired.values()] }, 0o600);
+        }
+        if (receiptChanged) saveBasis();
+        writeJsonAtomic(path, confirmed, 0o600);
+        checkpoint();
+      },
+    });
+  } finally {
+    if (pending.size) {
+      assertCurrent?.();
+      if (captureUnconfirmed(bases, pending, scan, attributedHashes, canReplay)) saveBasis();
+    }
+  }
   return {
     ...result,
     expiredBucketCount: expired.size,
+    lowerBoundBucketCount: Object.values(bases).filter(b => !b.rows).length,
     usageSyncComplete: Boolean(outgoing.usageThroughAt && !pending.size && !result.integrityBlocked &&
       result.acceptedBuckets === outgoing.buckets.length &&
       (result.usageThroughAt === undefined || result.usageThroughAt !== null)),

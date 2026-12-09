@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -532,70 +532,122 @@ test('legacy unbound hosted usage cannot replay after binding to the same active
   } });
 });
 
-test('manual recovery preserves the largest seen counters and archives only expired rejected buckets', async t => {
-  const home = profile(t);
-  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
-  t.after(() => server.close());
-  const url = 'http://127.0.0.1:' + server.port;
-  const admin = { url, adminKey: 'fixture' };
-  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
-  await joinFamilyBoard(member.inviteUri, { home });
-  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
-  mkdirSync(dir, { recursive: true });
-  const now = Date.now() - 60000;
-  function session(name, rows) {
-    const sqlite = new DatabaseSync(join(dir, name));
-    sqlite.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
-    for (const [tsMs, input] of rows) sqlite.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs, input }));
-    sqlite.close();
-  }
-  session('keep.db', [[now - 401 * 24 * HOUR_MS, 99], [now, 103]]);
-  session('pruned.db', [[now, 207]]);
-  const floor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
-  await floor('9.0.0');
-  await assert.rejects(runCli(home, url, ['sync', '--no-probe', '--days', '500']), /agy-family update/);
-  rmSync(join(dir, 'pruned.db'));
-  await floor('0.1.0');
-  const restored = await runCli(home, url, ['sync', '--no-probe']);
-  assert.match(restored.stderr, /1 个小时桶.*400 天.*未能补传/);
-  assert.deepEqual({ ...await server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets') }, { input: 310, steps: 2 });
-  const state = clientConfigDir(home);
-  assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
-  const archived = JSON.parse(readFileSync(join(state, 'expired-buckets.json')));
-  assert.deepEqual(archived.buckets.map(b => b.inputTokens), [99]);
-  await runCli(home, url, ['sync', '--no-probe', '--days', '500']);
-  const last = JSON.parse(readFileSync(join(state, 'last-payload.json')));
-  assert.ok(last.buckets.every(b => b.hourMs > now - 400 * 24 * HOUR_MS));
-  const result = JSON.parse(readFileSync(join(state, 'last-result.json')));
-  assert.equal(result.expiredBucketCount, 1);
-  assert.equal(result.usageSyncComplete, true);
-
-  // Each command uses a new CLI process. The server already owns 310 while the scan sees 103.
-  session('increment.db', [[now, 5]]);
-  const totals = () => server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets');
-  const check = async (input, steps, flags = []) => {
-    await runCli(home, url, ['sync', '--no-probe', ...flags]);
-    assert.deepEqual({ ...await totals() }, { input, steps });
-    const ack = JSON.parse(readFileSync(join(state, 'last-result.json')));
-    assert.equal(ack.integrityBlocked, 0);
-    assert.equal(ack.usageSyncComplete, true);
+for (const variant of ['after recovery', 'before recovery', 'renamed restore', 'dry-run preview', 'legacy lower bound']) {
+  test('manual replay with ' + variant, async t => {
+    const home = profile(t);
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+    t.after(() => server.close());
+    const url = 'http://127.0.0.1:' + server.port;
+    const admin = { url, adminKey: 'fixture' };
+    const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+    await joinFamilyBoard(member.inviteUri, { home });
+    const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now() - 60000;
+    function session(name, rows) {
+      const sqlite = new DatabaseSync(join(dir, name));
+      sqlite.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+      for (const [tsMs, input] of rows) sqlite.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs, input }));
+      sqlite.close();
+    }
+    session('keep.db', [[now - 401 * 24 * HOUR_MS, 99], [now, 103]]);
+    session('pruned.db', [[now, 207]]);
+    const floor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
+    await floor('9.0.0');
+    await assert.rejects(runCli(home, url, ['sync', '--no-probe', '--days', '500']), /agy-family update/);
+    const state = clientConfigDir(home);
+    const basisPath = join(state, 'replay-totals.json');
+    const receipts = JSON.parse(readFileSync(basisPath));
+    assert.equal(Object.keys(receipts.buckets).length, 1, 'no digests retained for the expired bucket');
+    assert.equal(Object.keys(Object.values(receipts.buckets)[0].rows).length, 2);
+    if (variant === 'after recovery') {
+      // Simulate a previously retained receipt crossing the server's acceptance horizon.
+      receipts.buckets[(now - 401 * 24 * HOUR_MS) + '|cli|expired'] = Object.values(receipts.buckets)[0];
+      writeFileSync(basisPath, JSON.stringify(receipts));
+    }
+    renameSync(join(dir, 'pruned.db'), join(home, 'saved.db'));
+    if (variant === 'before recovery' || variant === 'legacy lower bound') session('increment.db', [[now, 5]]);
+    if (variant === 'legacy lower bound') rmSync(basisPath); // Aggregate-only interrupted/old client.
+    if (variant === 'dry-run preview') {
+      const files = () => Object.fromEntries(readdirSync(state).map(name => [name, readFileSync(join(state, name)).toString('base64')]));
+      const before = files();
+      await runCli(home, url, ['sync', '--dry-run']);
+      assert.deepEqual(files(), before);
+    }
+    await floor('0.1.0');
+    const restored = await runCli(home, url, ['sync', '--no-probe']);
+    assert.match(restored.stderr, /1 个小时桶.*400 天.*未能补传/);
+    assert.deepEqual({ ...await server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets') }, variant === 'before recovery' ? { input: 315, steps: 3 } : { input: 310, steps: 2 });
     assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
-  };
-  await check(315, 3);
-  await check(315, 3, ['--full']);
-  session('pruned.db', [[now, 207]]); // Restoring the same historical observation must not bill it twice.
-  await check(315, 3);
-  for (const name of ['keep.db', 'increment.db', 'pruned.db']) rmSync(join(dir, name));
-  session('another-hour.db', [[now - 3 * HOUR_MS, 400]]);
-  await check(715, 4);
-  await check(715, 4, ['--full']);
+    const archived = JSON.parse(readFileSync(join(state, 'expired-buckets.json')));
+    assert.deepEqual(archived.buckets.map(b => b.inputTokens), [99]);
+    await runCli(home, url, ['sync', '--no-probe', '--days', '500']);
+    const last = JSON.parse(readFileSync(join(state, 'last-payload.json')));
+    assert.ok(last.buckets.every(b => b.hourMs > now - 400 * 24 * HOUR_MS));
+    const result = JSON.parse(readFileSync(join(state, 'last-result.json')));
+    assert.equal(result.expiredBucketCount, 1);
+    assert.equal(result.usageSyncComplete, true);
 
-  // A separate member on this same machine has no claim to the replay adjustment.
-  const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other' } });
-  await joinFamilyBoard(other.inviteUri, { home });
-  session('new-member.db', [[now, 5]]);
-  await runCli(home, url, ['sync', '--no-probe']);
-  const otherHour = await server.db.get('SELECT input_tokens,steps FROM usage_buckets WHERE member_id=? AND bucket_hour_ms=?',
-    [other.member.id, Math.floor(now / HOUR_MS) * HOUR_MS]);
-  assert.deepEqual({ ...otherHour }, { input_tokens: 5, steps: 1 });
+    // Each command uses a new CLI process. The server already owns 310 while the scan sees 103.
+    if (variant === 'legacy lower bound') {
+      assert.match(restored.stderr, /只能确认累计用量下限/);
+      assert.equal(result.lowerBoundBucketCount, 1);
+      assert.equal(Object.values(JSON.parse(readFileSync(basisPath)).buckets)[0].rows, null);
+      return;
+    }
+    assert.equal(result.lowerBoundBucketCount, 0);
+    assert.equal(Object.keys(JSON.parse(readFileSync(basisPath)).buckets).length, 1);
+    if (variant !== 'before recovery') session('increment.db', [[now, 5]]);
+    const totals = () => server.db.get('SELECT SUM(input_tokens) AS input, SUM(steps) AS steps FROM usage_buckets');
+    const check = async (input, steps, flags = []) => {
+      await runCli(home, url, ['sync', '--no-probe', ...flags]);
+      assert.deepEqual({ ...await totals() }, { input, steps });
+      const ack = JSON.parse(readFileSync(join(state, 'last-result.json')));
+      assert.equal(ack.integrityBlocked, 0);
+      assert.equal(ack.usageSyncComplete, true);
+      assert.equal(existsSync(join(state, 'pending-buckets.json')), false);
+    };
+    await check(315, 3);
+    await check(315, 3, ['--full']);
+    const restoredName = variant === 'renamed restore' ? 'renamed.db' : 'pruned.db';
+    renameSync(join(home, 'saved.db'), join(dir, restoredName));
+    await check(315, 3);
+    for (const name of ['keep.db', 'increment.db', restoredName]) rmSync(join(dir, name));
+    session('another-hour.db', [[now - 3 * HOUR_MS, 400]]);
+    await check(715, 4);
+    await check(715, 4, ['--full']);
+
+    // A separate member on this same machine has no claim to the replay adjustment.
+    const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other' } });
+    await joinFamilyBoard(other.inviteUri, { home });
+    assert.equal(existsSync(basisPath), false);
+    session('new-member.db', [[now, 5]]);
+    await runCli(home, url, ['sync', '--no-probe']);
+    const otherHour = await server.db.get('SELECT input_tokens,steps FROM usage_buckets WHERE member_id=? AND bucket_hour_ms=?',
+      [other.member.id, Math.floor(now / HOUR_MS) * HOUR_MS]);
+    assert.deepEqual({ ...otherHour }, { input_tokens: 5, steps: 1 });
+    assert.equal(existsSync(basisPath), false, 'ordinary successful uploads have no recovery digest file');
+  });
+}
+
+test('unchanged retry removes scoped step evidence after a complete ACK', async t => {
+  const home = profile(t);
+  const key = 'a'.repeat(22);
+  const now = Date.now();
+  const hourMs = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const bucket = { hourMs, source: 'cli', model: 'fixture', steps: 2, inputTokens: 20, outputTokens: 0, cacheReadTokens: 0, thinkingTokens: 0, estUsd: 0 };
+  const cfg = { url: 'https://board.test', token: 'fixture', memberId: 'member' };
+  const payload = { buckets: [bucket], deviceId: 'device', account: { status: 'unbound' } };
+  const scan = { visitCountedSteps(visit) {
+    const entry = { ts: now, model: 'fixture', source: 'cli', input: 10 };
+    visit(entry, null, null, key);
+    visit(entry, null, null, key);
+  } };
+  const options = { home, cfg, payload, scan, nextSyncedHashes: diffSyncBuckets([bucket]).nextSyncedHashes };
+  const basisPath = join(clientConfigDir(home), 'replay-totals.json');
+  await assert.rejects(pushClientSync({ ...options, fetchFn: async () => new Response('', { status: 426 }) }));
+  const records = Object.values(JSON.parse(readFileSync(basisPath)).buckets);
+  assert.deepEqual(records[0].rows[key], [2, 10, 0, 0, 0]);
+  await pushClientSync({ ...options, fetchFn: async () => Response.json({ ok: true, acceptedBuckets: 1 }) });
+  assert.equal(existsSync(basisPath), false);
 });

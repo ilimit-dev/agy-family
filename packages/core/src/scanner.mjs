@@ -219,7 +219,7 @@ function reconcileOrcaSteps(files, previous, roots) {
       if (owner.session !== watermark) stepSessions[index] = owner.session;
       const attributed = owner.source === entry.source ? entry : { ...entry, source: owner.source };
       record.entries[index] = attributed;
-      if (!live.has(key)) counted.push({ entry: attributed, session: owner.session });
+      if (!live.has(key)) counted.push({ entry: attributed, session: owner.session, fingerprint: record.fingerprints[index] });
       live.add(key);
     });
     if (Object.keys(stepSessions).length) record.stepSessions = stepSessions;
@@ -305,7 +305,6 @@ export async function scanLocalUsage({
   let skippedHostedDbs = 0;
 
   function recordEntry(entry, session, file) {
-    if (sourceFilter !== 'all' && entry.source !== sourceFilter) return;
     entries.push(entry);
     let summary = summaries.get(session);
     if (!summary) {
@@ -508,13 +507,21 @@ export async function scanLocalUsage({
   }
 
   reconcileOrcaSteps(filesRead, prevCache, targetRoots);
-  for (const file of filesRead) {
-    if (file.counted) {
-      for (const { entry, session } of file.counted) recordEntry(entry, session, file);
-    } else {
-      for (const entry of file.record.entries) recordEntry(entry, file.record.session, file);
+  // Replay can revisit precisely the steps counted for billing, including Orca copy deduplication.
+  // Digests are already in the scanner cache; no additional per-step index is persisted here.
+  function visitCountedSteps(visit) {
+    const counted = (entry, session, file, fingerprint) => {
+      if (sourceFilter === 'all' || entry.source === sourceFilter) visit(entry, session, file, fingerprint);
+    };
+    for (const file of filesRead) {
+      if (file.counted) {
+        for (const { entry, session, fingerprint } of file.counted) counted(entry, session, file, fingerprint);
+      } else {
+        file.record.entries.forEach((entry, i) => counted(entry, file.record.session, file, file.record.fingerprints?.[i]));
+      }
     }
   }
+  visitCountedSteps(recordEntry);
 
   let allTimeTokens = 0;
   for (const e of entries) {
@@ -536,6 +543,7 @@ export async function scanLocalUsage({
     entries,
     scannedDbs,
     cachedDbs,
+    visitCountedSteps,
     odometer: {
       dbFiles: totalDbFiles,
       allTimeSteps: entries.length,

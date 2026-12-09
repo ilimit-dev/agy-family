@@ -52,7 +52,7 @@ import {
 } from '../../core/src/index.mjs';
 import { cancelPendingSync, drainPendingSync, wakePendingSync, withClientSyncLock } from '../src/pending-sync.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
+import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, recoveryLimitNotice, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
 import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
@@ -350,6 +350,7 @@ async function runMasterQuotaSync({
 }
 
 function runSyncOnce(options) {
+  if (options.dryRun) return uploadUsage(options);
   return withClientSyncLock(options.home || homedir(), () => uploadUsage(options));
 }
 
@@ -377,9 +378,9 @@ async function uploadUsage({
     });
     if (!slot.claimed) return null;
   }
-  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '' });
+  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '', persist: !dryRun });
   if (!dryRun && cfg.url && cfg.token) await maybeRefreshSyncBinding(cfg, home, deviceId);
-  if (!noProbe) {
+  if (!dryRun && !noProbe) {
     let personal = { captured: false, reason: 'skipped' };
     try {
       personal = await syncPersonalAccountQuota({
@@ -419,7 +420,7 @@ async function uploadUsage({
   const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home));
   const prevLedger = readJsonSafe(accountLedgerPath(home));
 
-  const { payload, scan, nextSyncedHashes, nextAccountLedger, stats } = await buildSyncPayload({
+  const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats } = await buildSyncPayload({
     deviceId,
     clientKind: 'cli',
     clientVersion: CLI_VERSION,
@@ -440,8 +441,6 @@ async function uploadUsage({
 
   checkSession();
   if (scan.readFailed) throw new Error('Conversation scan incomplete. Usage will be retried.');
-  writePrivateJson(scanCachePath(home), scan.nextCache);
-
   if (dryRun) {
     console.log(JSON.stringify(payload, null, 2));
     console.error(
@@ -456,6 +455,7 @@ async function uploadUsage({
     return null;
   }
 
+  writePrivateJson(scanCachePath(home), scan.nextCache);
   if (!cfg.url || !cfg.token) {
     throw new Error('Not joined to any family group yet. Run: agy-family join <agyfam://join?...>');
   }
@@ -465,7 +465,7 @@ async function uploadUsage({
   }
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, previousCache: cache, currentCache: scan.nextCache, home, assertCurrent: checkSession });
+    res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, assertCurrent: checkSession });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, err });
@@ -507,6 +507,7 @@ async function uploadUsage({
   }
 
   if (!quiet) {
+    if (res.lowerBoundBucketCount) console.warn(recoveryLimitNotice(res.lowerBoundBucketCount));
     if (res.expiredBucketCount) console.warn(expiredUsageNotice(res.expiredBucketCount));
     const m = res.member || {};
     const verNotice = formatCliVersionNotice({
@@ -788,7 +789,7 @@ async function main() {
   }
   // The OS may have stopped the detached worker (for example during reboot).
   // The first hook or CLI invocation can resume its saved work, even without a new Stop.
-  if (!['join', 'leave', 'uninstall', 'hook'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
+  if (!(cmd === 'sync' && args.includes('--dry-run')) && !['join', 'leave', 'uninstall', 'hook'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
     try {
       if (existsSync(join(configBaseDir(), 'pending-sync.db')) && inspectAntigravityIntegration().hookEnabled) {
         wakePendingSync({ home: homedir(), cfg: readJsonSafe(clientConfigPath()), cliPath: THIS_CLI_PATH });
@@ -855,7 +856,7 @@ async function main() {
       console.log('Sync interval is set on the family board. Local --interval is ignored.');
     }
 
-    const cfg = getOrCreateClientConfig();
+    const cfg = dryRun ? readJsonSafe(clientConfigPath()) || {} : getOrCreateClientConfig();
     const hasMasterHost = Boolean(readMasterConfig() && readHostConfig()?.url && readHostConfig()?.adminKey);
     const hasMemberClient = Boolean(cfg.url && cfg.token);
 
@@ -1380,6 +1381,7 @@ async function main() {
       }
     }
     const lastResStatus = readJsonSafe(lastResultPath());
+    if (lastResStatus?.lowerBoundBucketCount) console.warn(recoveryLimitNotice(lastResStatus.lowerBoundBucketCount));
     if (lastResStatus?.expiredBucketCount) console.warn(expiredUsageNotice(lastResStatus.expiredBucketCount));
     const statusVerNotice = formatCliVersionNotice({
       localVersion: CLI_VERSION,

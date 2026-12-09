@@ -26,7 +26,7 @@ export function deriveAnonymousDeviceId(seed) {
 
 // Shared per-machine anonymous device ID (~/.config/agy-family/device-id) so repeated CLI
 // invocations and Stop hooks on the same computer stay strictly idempotent.
-export function getOrCreateSharedDeviceId({ home = homedir(), fallbackId = '' } = {}) {
+export function getOrCreateSharedDeviceId({ home = homedir(), fallbackId = '', persist = true } = {}) {
   const filePath = join(home, '.config', 'agy-family', 'device-id');
   try {
     if (existsSync(filePath)) {
@@ -41,6 +41,7 @@ export function getOrCreateSharedDeviceId({ home = homedir(), fallbackId = '' } 
     typeof fallbackId === 'string' && /^[a-zA-Z0-9_-]{8,32}$/.test(fallbackId.trim())
       ? fallbackId.trim()
       : deriveAnonymousDeviceId();
+  if (!persist) return nextId;
   try {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
     try {
@@ -274,6 +275,7 @@ export async function buildSyncPayload({
     payload,
     scan,
     nextSyncedHashes,
+    attributedHashes: diff.nextSyncedHashes,
     nextAccountLedger: attr.nextLedger,
     detectedAccount: detected,
     stats: {

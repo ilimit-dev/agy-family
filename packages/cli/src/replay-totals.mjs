@@ -1,114 +1,135 @@
-// Local-only adjustment for a replayed hourly bucket whose source history shrank.
-// Subsequent scans add new usage to the replayed total. A restored observation
-// replaces its carried contribution instead of charging it again.
-import { bucketKey, estimateUsageUsd, toHourBucketMs } from '../../core/src/index.mjs';
+// Only overlapping snapshots of the same device, member and binding reach this module.
+// An aggregate ACK confirms counters, not which individual turns they contain.
+import { bucketKey, estimateUsageUsd, MAX_BUCKET_AGE_MS, toHourBucketMs } from '../../core/src/index.mjs';
 
-const counters = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'thinkingTokens', 'steps'];
+const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'thinkingTokens', 'steps'];
+const sameTotals = (a, b) => fields.every(f => (a[f] || 0) === (b[f] || 0));
 
-function observations(cache, keys) {
-  const groups = new Map();
-  for (const record of Object.values(cache || {})) {
-    const occurrences = new Map();
-    for (const [i, e] of (record.entries || []).entries()) {
-      const key = bucketKey({ hourMs: toHourBucketMs(e.ts), source: e.source, model: e.model });
-      if (!keys.has(key)) continue;
-      const session = record.stepSessions?.[i] || record.watermark || record.session;
-      const id = JSON.stringify([session, record.fingerprints?.[i], e.ts, e.input, e.output, e.cacheRead, e.thinking]);
-      const count = (occurrences.get(id) || 0) + 1;
-      occurrences.set(id, count);
-      if (!groups.has(key)) groups.set(key, new Map());
-      const rows = groups.get(key);
-      // Scanner-attributed copies of a step in migrated/forked databases share a logical owner.
-      rows.set(id, Math.max(count, rows.get(id) || 0));
-    }
+function totalSteps(rows) {
+  const totals = [0, 0, 0, 0, 0];
+  for (const [count, input, output, cache, thinking] of Object.values(rows)) {
+    [input, output, cache, thinking, 1].forEach((v, i) => { totals[i] += count * v; });
   }
-  return groups;
+  return Object.fromEntries(fields.map((f, i) => [f, totals[i]]));
 }
 
-function remainingBasis(basis, live) {
-  const absent = counters.map(() => 0);
-  const missing = new Map();
-  for (const [id, atLoss, lost] of basis.missing) {
-    const returned = Math.min(lost, Math.max(0, (live?.get(id) || 0) - atLoss));
-    const [, , , input, output, cache, thinking] = JSON.parse(id);
-    [input, output, cache, thinking, 1].forEach((v, i) => { absent[i] += (lost - returned) * (v || 0); });
-    if (lost > returned) missing.set(id, lost - returned);
-  }
-  return { offset: basis.offset.map((limit, i) => Math.min(limit, absent[i])), missing };
+function lowerBound(a, b) {
+  const bucket = { ...a };
+  for (const field of fields) bucket[field] = Math.max(a[field] || 0, b[field] || 0);
+  return bucket;
 }
 
-export function reconcileReplayTotals(fresh, pending, bases, previousCache, currentCache, localHashes, canReplay) {
-  const affected = new Map();
-  // Delta scans omit unchanged buckets. Recover their local counters from
-  // the scan fingerprint, or use zero if the bucket disappeared entirely.
-  if (canReplay) {
-    for (const [key, old] of pending) {
-      const hash = localHashes[key];
-      if (!hash) affected.set(key, null);
-      else if (!bases[key]) {
-        const values = hash.split(':').map(Number);
-        if (counters.some((f, i) => old[f] > values[i])) {
-          const local = { ...old };
-          counters.forEach((f, i) => { local[f] = values[i]; });
-          affected.set(key, local);
-        }
-      }
+// Read the scanner's stable metadata digests only for outstanding or previously divergent buckets.
+// Require all counters to match the attributed scan: a partially excluded raw scan proves no overlap.
+function scanEvidence(scan, keys, hashes) {
+  const grouped = new Map();
+  if (!keys.size) return grouped;
+  scan?.visitCountedSteps?.((entry, _session, _file, digest) => {
+    const key = bucketKey({ hourMs: toHourBucketMs(entry.ts), model: entry.model, source: entry.source });
+    if (!keys.has(key) || grouped.get(key) === null) return;
+    if (!digest) {
+      grouped.set(key, null);
+      return;
     }
-  }
-  for (const b of fresh) {
-    const key = bucketKey(b);
-    const old = pending.get(key);
-    if (canReplay && (bases[key] || (old && counters.some(f => old[f] > (b[f] || 0))))) {
-      affected.set(key, b);
-    } else {
-      affected.delete(key);
-      const merged = { ...b };
-      if (old) {
-        for (const f of [...counters, 'estUsd']) merged[f] = Math.max(old[f] || 0, b[f] || 0);
-      }
-      pending.set(key, merged);
+    if (!grouped.has(key)) grouped.set(key, Object.create(null));
+    const rows = grouped.get(key);
+    const row = rows[digest] ??= [0, entry.input || 0, entry.output || 0, entry.cacheRead || 0, entry.thinking || 0];
+    row[0]++;
+  });
+  for (const [key, rows] of grouped) {
+    const hash = hashes[key]?.split(':').map(Number);
+    if (!rows || !hash) {
+      grouped.set(key, null);
+      continue;
     }
+    const total = totalSteps(rows);
+    if (!fields.every((f, i) => total[f] === hash[i])) grouped.set(key, null);
   }
-  if (!affected.size) return false;
+  return grouped;
+}
 
-  const live = observations(currentCache, affected);
-  let prior;
+export function pruneReplayRecords(records, now = Date.now()) {
   let changed = false;
-  for (const [key, b] of affected) {
-    if (!b && live.has(key)) continue; // On disk, just outside this scan's window.
-    const rows = live.get(key);
-    const old = pending.get(key);
-    const { offset, missing } = remainingBasis(bases[key] || { offset: counters.map(() => 0), missing: [] }, rows);
-    // Add only the shortfall against the already attributed journal. Raw cache
-    // observations identify returning steps but cannot create billable usage.
-    if (old && counters.some((f, i) => old[f] > (b?.[f] || 0) + offset[i])) {
-      prior ??= observations(previousCache, affected);
-      for (const [id, count] of prior.get(key) || []) {
-        const lost = count - (rows?.get(id) || 0);
-        if (lost > 0) missing.set(id, (missing.get(id) || 0) + lost);
-      }
-      counters.forEach((f, i) => { offset[i] = Math.max(offset[i], (old[f] || 0) - (b?.[f] || 0)); });
-      bases[key] = {
-        floor: counters.map((f, i) => Math.max(old[f] || 0, bases[key]?.floor[i] || 0)),
-        offset,
-        missing: Array.from(missing, ([id, lost]) => [id, rows?.get(id) || 0, lost]),
-      };
+  for (const key of Object.keys(records)) {
+    if (Number(key.split('|', 1)[0]) < now - MAX_BUCKET_AGE_MS) {
+      delete records[key];
       changed = true;
     }
-    if (!b) continue;
-    const projected = { ...b };
-    const floor = bases[key]?.floor;
-    counters.forEach((f, i) => { projected[f] = Math.max(floor?.[i] || 0, (b[f] || 0) + offset[i]); });
-    projected.estUsd = estimateUsageUsd({ model: b.model, input: projected.inputTokens,
-      output: projected.outputTokens, cacheRead: projected.cacheReadTokens });
-    pending.set(key, projected);
   }
   return changed;
 }
 
-// Store only higher acknowledged counters; repeated ACKs are idempotent.
-export function advanceReplayFloor(basis, bucket) {
-  if (!basis || !counters.some((f, i) => bucket[f] > basis.floor[i])) return false;
-  basis.floor = counters.map((f, i) => Math.max(basis.floor[i], bucket[f] || 0));
-  return true;
+// A normal fully accepted sync never creates a digest journal. Save only unconfirmed,
+// unexpired buckets after a 426, interrupted request, or partial ACK.
+export function captureUnconfirmed(records, pending, scan, hashes, canReplay) {
+  const keys = new Set([...pending.keys()].filter(key => !records[key] &&
+    Number(key.split('|', 1)[0]) >= Date.now() - MAX_BUCKET_AGE_MS));
+  const proof = scanEvidence(canReplay ? scan : null, keys, hashes);
+  for (const key of keys) {
+    const bucket = pending.get(key);
+    const rows = proof.get(key);
+    records[key] = { bucket, rows: rows && sameTotals(bucket, totalSteps(rows)) ? rows : null };
+  }
+  return keys.size > 0;
+}
+
+export function reconcileReplayTotals(fresh, pending, records, scan, hashes, canReplay) {
+  const local = new Map(fresh.map(b => [bucketKey(b), b]));
+  const cutoff = Date.now() - MAX_BUCKET_AGE_MS;
+  const keys = new Set([...pending.keys(), ...Object.keys(records)].filter(k => Number(k.split('|', 1)[0]) >= cutoff));
+  const proof = scanEvidence(canReplay ? scan : null, keys, hashes);
+  let changed = false;
+  for (const key of keys) {
+    const queued = pending.get(key);
+    let previous = records[key];
+    if (!canReplay) continue;
+    // Older preview builds only stored a high-water mark. Retain it without guessing step identities.
+    if (previous && !previous.bucket) {
+      const [hour, source, ...model] = key.split('|');
+      const bucket = { hourMs: Number(hour), source, model: model.join('|') };
+      fields.forEach((f, i) => { bucket[f] = previous.floor?.[i] || 0; });
+      previous = records[key] = { bucket, rows: null, retain: true };
+      changed = true;
+    }
+    if (!previous && queued) previous = { bucket: queued, rows: null };
+    if (!previous) continue;
+
+    let current = local.get(key);
+    if (!current && hashes[key]) {
+      const values = hashes[key].split(':').map(Number);
+      current = { ...previous.bucket };
+      fields.forEach((f, i) => { current[f] = values[i]; });
+    }
+    if (!current) {
+      if (queued && !previous.retain) { records[key] = { ...previous, retain: true }; changed = true; }
+      continue;
+    }
+
+    const observed = proof.get(key);
+    let rows = null;
+    let bucket;
+    if (previous.rows && observed && (!queued || sameTotals(queued, previous.bucket))) {
+      // Union by digest and multiplicity. Removing, restoring or renaming a file never adds its steps twice.
+      rows = { ...previous.rows };
+      for (const [id, row] of Object.entries(observed)) {
+        if (!rows[id] || rows[id][0] < row[0]) rows[id] = row;
+      }
+      bucket = { ...current, ...totalSteps(rows) };
+    } else {
+      bucket = lowerBound(previous.bucket, current);
+      if (queued) bucket = lowerBound(bucket, queued);
+    }
+    bucket.estUsd = estimateUsageUsd({ model: bucket.model, input: bucket.inputTokens,
+      output: bucket.outputTokens, cacheRead: bucket.cacheReadTokens });
+    const retain = Boolean(previous.retain || !rows || !sameTotals(bucket, current));
+    if (queued || local.has(key) || !sameTotals(bucket, previous.bucket)) {
+      pending.set(key, bucket);
+      records[key] = { bucket, rows, retain };
+      changed = true;
+    }
+    local.delete(key);
+  }
+  // Non-replayed buckets keep the existing account filter and cumulative ACK rules.
+  for (const [key, b] of local) pending.set(key, pending.has(key) ? lowerBound(pending.get(key), b) : b);
+  return changed;
 }
