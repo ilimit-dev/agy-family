@@ -1,3 +1,4 @@
+import { USAGE_SOURCES } from '../../core/src/usage-sources.mjs';
 // Framework-free Web Standard Fetch API server shared across Cloudflare Workers (D1)
 // and Docker / Node.js (built-in node:sqlite).
 
@@ -115,7 +116,7 @@ export function createApp({
           : from
             ? 'custom'
             : 'today';
-        const source = ['desktop', 'cli'].includes(url.searchParams.get('source'))
+        const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
         const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
@@ -136,7 +137,7 @@ export function createApp({
           : from
             ? 'custom'
             : 'cycle';
-        const source = ['desktop', 'cli'].includes(url.searchParams.get('source'))
+        const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
         const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });

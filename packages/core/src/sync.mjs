@@ -125,7 +125,7 @@ export async function buildSyncPayload({
       // Usage sync must still proceed when the personal quota read fails.
     }
   }
-  const scan = await scanLocalUsage({ home, roots, sourceFilter, reader, fileCache });
+  const scan = await scanLocalUsage({ home, roots, sourceFilter, reader, fileCache, expectedEmailHash, forceRead: fullSync });
   const sinceMs = now - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
   const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
 
@@ -202,7 +202,7 @@ export async function buildSyncPayload({
         .slice(0, 64)
         .map((f) => ({
           id: createHash('sha256')
-            .update(`${effectiveDeviceId}|${f.source}${f.rootId ? `:${f.rootId}` : ''}:${f.file}`)
+            .update(`${effectiveDeviceId}|${f.session}`)
             .digest('hex')
             .slice(0, 12),
           steps: Math.max(0, Math.floor(Number(f.steps) || 0)),

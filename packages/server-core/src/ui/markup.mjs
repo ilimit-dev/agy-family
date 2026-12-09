@@ -70,6 +70,9 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
       <button data-src="all" class="active" data-i18n="srcAll">全部</button>
       <button data-src="desktop" data-i18n="srcIde">桌面 IDE</button>
       <button data-src="cli">CLI</button>
+      <button data-src="orca">Orca</button>
+      <button data-src="t3code">T3 Code</button>
+      <button data-src="acp">ACP</button>
     </div>
   </div>
 

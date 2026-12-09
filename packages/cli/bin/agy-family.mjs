@@ -52,7 +52,7 @@ import {
 } from '../../core/src/index.mjs';
 import { cancelPendingSync, drainPendingSync, wakePendingSync, withClientSyncLock } from '../src/pending-sync.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, pushClientSync, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
+import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, pushClientSync, refreshSyncBinding, readJsonSafe, writeJsonAtomic } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
 import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
@@ -375,6 +375,8 @@ async function uploadUsage({
     });
     if (!slot.claimed) return null;
   }
+  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '' });
+  if (!dryRun && cfg.url && cfg.token) await refreshSyncBinding(cfg, home, deviceId);
   if (!noProbe) {
     let personal = { captured: false, reason: 'skipped' };
     try {
@@ -411,10 +413,9 @@ async function uploadUsage({
     }
   }
 
-  const cache = fullSync ? null : readJsonSafe(scanCachePath(home));
+  const cache = readJsonSafe(scanCachePath(home));
   const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home));
   const prevLedger = readJsonSafe(accountLedgerPath(home));
-  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId || '' });
 
   const { payload, scan, nextSyncedHashes, nextAccountLedger, stats } = await buildSyncPayload({
     deviceId,

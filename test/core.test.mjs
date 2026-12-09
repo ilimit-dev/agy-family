@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,6 +16,7 @@ import {
   CLOUD_CODE_PROD_BASE,
   syncPersonalAccountQuota,
   decodeInviteInput,
+  defaultConversationRoots,
   defaultDesktopAppStoragePaths,
   deriveAnonymousDeviceId,
   detectLocalActiveAccountHash,
@@ -1798,4 +1799,124 @@ test('v0.6.53: antigravity-ide scanning, multi-account family quota vault on mis
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
+});
+
+test('hosted root discovery follows Orca platform profiles and T3 Code instance directories', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-discovery-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const slot = 'a'.repeat(32);
+  const instance = 'b'.repeat(64);
+  for (const [platform, env, base] of [
+    ['darwin', {}, join(home, 'Library', 'Application Support', 'orca')],
+    ['linux', {}, join(home, '.config', 'orca')],
+    ['linux', { XDG_CONFIG_HOME: join(home, 'xdg') }, join(home, 'xdg', 'orca')],
+    ['win32', { APPDATA: join(home, 'Roaming') }, join(home, 'Roaming', 'orca')],
+  ]) {
+    const dir = join(base, 'agy-sessions', slot, 'conversations');
+    mkdirSync(dir, { recursive: true });
+    const legacyDir = join(base, 'antigravity-agy-chat', 'antigravity-acp', 'conversations');
+    mkdirSync(legacyDir, { recursive: true });
+    const roots = defaultConversationRoots(home, { platform, env });
+    assert.ok(roots.some((r) => r.source === 'orca' && r.dir === legacyDir));
+    assert.ok(roots.some((r) => r.source === 'orca' && r.dir === dir));
+    assert.deepEqual(roots.slice(0, 3).map((r) => r.source), ['desktop', 'desktop', 'cli']);
+    const empty = await scanLocalUsage({ roots });
+    assert.deepEqual(empty.entries, []);
+    assert.equal(empty.scannedDbs, 0);
+    assert.equal(empty.readFailed, false);
+    assert.equal(empty.complete, true);
+  }
+  for (const state of ['userdata', 'dev']) {
+    const dir = join(home, '.t3', state, 'providers', 'antigravity', instance, 'antigravity-acp', 'conversations');
+    mkdirSync(dir, { recursive: true });
+    const roots = defaultConversationRoots(home, { env: {} });
+    assert.ok(roots.some((r) => r.dir === dir && r.source === 't3code'));
+    assert.deepEqual((await scanLocalUsage({ roots })).entries, []);
+  }
+  const env = { T3CODE_HOME: join(home, 'custom-t3'), ORCA_USER_DATA_PATH: join(home, 'custom-orca') };
+  const t3 = join(env.T3CODE_HOME, 'userdata', 'providers', 'antigravity', instance, 'antigravity-acp', 'conversations');
+  const orca = join(env.ORCA_USER_DATA_PATH, 'agy-sessions', slot, 'conversations');
+  for (const dir of [t3, orca]) mkdirSync(dir, { recursive: true });
+  const acp = join(home, '.gemini', 'antigravity-acp', 'conversations');
+  mkdirSync(acp, { recursive: true });
+  env.GEMINI_HOME = join(env.T3CODE_HOME, 'userdata', 'providers', 'antigravity', instance);
+  const roots = defaultConversationRoots(home, { env });
+  assert.equal(roots.filter((r) => r.dir === t3).length, 1);
+  assert.ok(roots.some((r) => r.dir === acp && r.source === 'acp'));
+  assert.ok(roots.some((r) => r.dir === t3 && r.source === 't3code'));
+  assert.ok(roots.some((r) => r.dir === orca && r.source === 'orca'));
+
+  const now = Date.now();
+  for (const dir of [t3, orca, acp]) {
+    const db = new DatabaseSync(join(dir, 'sample.db'));
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs: now }));
+    db.close();
+  }
+  writeFileSync(join(orca, 'staged.db'), '');
+  writeFileSync(join(orca, 'staged.db.migrating'), '');
+  const opts = { home, roots, now, refreshPersonalQuota: false, activeEmailHash: 'a'.repeat(64) };
+  const first = await buildSyncPayload(opts);
+  assert.deepEqual(first.payload.buckets.map((b) => [b.source, b.steps]), [['acp', 1], ['orca', 1], ['t3code', 1]]);
+  assert.equal(first.scan.odometer.allTimeSteps, 3);
+  const cached = await buildSyncPayload({ ...opts, fileCache: first.scan.nextCache });
+  assert.equal(cached.scan.cachedDbs, 3);
+  assert.deepEqual(cached.payload.buckets, first.payload.buckets);
+  for (const item of Object.values(first.scan.nextCache)) item.v = 3;
+  const upgrade = await buildSyncPayload({ ...opts, fileCache: first.scan.nextCache });
+  assert.equal(upgrade.scan.scannedDbs, 3);
+
+  // Even a matching desktop login cannot establish the account of historical hosted steps.
+  const bound = await buildSyncPayload({ ...opts, expectedEmailHash: opts.activeEmailHash, fileCache: upgrade.scan.nextCache });
+  assert.deepEqual(bound.payload.buckets, []);
+  assert.deepEqual(bound.scan.nextCache, {});
+  assert.equal(bound.scan.skippedHostedDbs, 3);
+  assert.equal(bound.scan.scannedDbs, 0);
+  assert.equal(bound.scan.readFailed, false);
+  assert.equal(bound.payload.odometer, null);
+  assert.equal(bound.payload.sessionWatermarks, undefined);
+  assert.equal(bound.payload.usageThroughAt, undefined);
+});
+
+test('physical aliases count once and inaccessible hosted roots do not block bound native usage', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-alias-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const profile = join(home, 'profile');
+  const dir = join(profile, 'antigravity-acp', 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const alias = join(home, 'alias');
+  symlinkSync(profile, alias, 'junction');
+  writeFileSync(join(dir, 'sample.db'), '');
+  const reader = { readStepMetadata: () => [makeStepMetadata({ tsMs: Date.now() })] };
+  const scan = await scanLocalUsage({ reader, roots: [
+    { source: 't3code', dir }, { source: 'acp', dir: join(alias, 'antigravity-acp', 'conversations') },
+  ] });
+  assert.deepEqual(scan.entries.map((e) => e.source), ['t3code']);
+  assert.equal(scan.odometer.dbFiles, 1);
+
+  // ENOTDIR is reproducible without depending on the current user's permission to chmod.
+  const nativeDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(nativeDir, { recursive: true });
+  writeFileSync(join(nativeDir, 'native.db'), '');
+  writeFileSync(join(home, '.gemini', 'antigravity-acp'), '');
+  mkdirSync(join(home, '.t3', 'userdata', 'providers'), { recursive: true });
+  writeFileSync(join(home, '.t3', 'userdata', 'providers', 'antigravity'), '');
+  const bound = await scanLocalUsage({ home, reader, expectedEmailHash: 'b'.repeat(64) });
+  assert.deepEqual(bound.entries.map((e) => e.source), ['cli']);
+  assert.equal(bound.readFailed, false);
+  assert.equal(bound.complete, false);
+  assert.equal((await scanLocalUsage({ home, reader })).readFailed, true);
+});
+
+test('Orca cross-volume fallback uses the Windows runtime user profile', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-volumes-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const user = join(home, 'runtime-profile');
+  const dir = join(user, '.gemini', 'sessions', 'c'.repeat(32), 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const otherVolume = user.toUpperCase().startsWith('Z:') ? 'Y:' : 'Z:';
+  const roots = defaultConversationRoots(home, { platform: 'win32', env: {
+    USERPROFILE: user, APPDATA: otherVolume + '/Roaming',
+  } });
+  assert.ok(roots.some((root) => root.dir === dir && root.source === 'orca'));
 });

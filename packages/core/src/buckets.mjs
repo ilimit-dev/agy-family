@@ -2,6 +2,8 @@
 // Converts individual numeric step entries into compact, idempotent hourly buckets.
 // Output contains ZERO session IDs, ZERO workspace paths, ZERO prompts, ZERO replies.
 
+import { normalizeUsageSource } from './usage-sources.mjs';
+
 import { estimateUsageUsd } from './pricing.mjs';
 
 export const HOUR_MS = 60 * 60 * 1000;
@@ -23,7 +25,7 @@ export function aggregateHourlyBuckets(entries, { sinceMs = null, now = Date.now
     if (e.ts < minTs || e.ts > maxTs) continue;
 
     const hourMs = toHourBucketMs(e.ts);
-    const source = e.source === 'cli' ? 'cli' : 'desktop';
+    const source = normalizeUsageSource(e.source);
     const model = String(e.model || 'Unknown').trim().slice(0, 64) || 'Unknown';
     const key = `${hourMs}|${source}|${model}`;
 

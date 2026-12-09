@@ -2,6 +2,8 @@
 // PRIVACY INVARIANT: Extracts ONLY numeric timestamps, model enum IDs, and token counts.
 // Never inspects or retains prompts, replies, file paths, or account identifiers.
 
+import { normalizeUsageSource } from './usage-sources.mjs';
+
 export const MODEL_ENUM_MAP = Object.freeze({
   // Gemini 4 Neon (MODEL_PLACEHOLDER_M532..M537)
   1532: 'Gemini 4 Neon',
@@ -140,7 +142,7 @@ export function parseStepUsageMetadata(metadata, { source = 'desktop', onUnreada
 
     return {
       ts,
-      source: source === 'cli' ? 'cli' : 'desktop',
+      source: normalizeUsageSource(source),
       model: resolveModelEnum(u[1]),
       input,
       output,

@@ -30,7 +30,7 @@ import {
 import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { cancelPendingSync, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
-import { assertCurrentClient, clientConfigDir, joinFamilyBoard, pushClientSync, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
+import { assertCurrentClient, clientConfigDir, joinFamilyBoard, pushClientSync, refreshSyncBinding, readJsonSafe, writeJsonAtomic } from './client-state.mjs';
 import {
   checkPreInvocationVersionReminder,
   formatInlineVersionNotice,
@@ -1001,10 +1001,11 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const lastPayloadPath = join(dir, 'last-payload.json');
   const lastResPath = join(dir, 'last-result.json');
 
-  const cache = fullSync ? null : readJsonSafe(scanCachePath);
+  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
+  await refreshSyncBinding(cfg, home, deviceId, fetchFn);
+  const cache = readJsonSafe(scanCachePath);
   const prevHashes = readJsonSafe(syncedHashesPath);
   const prevLedger = readJsonSafe(accountLedgerPath);
-  const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
 
   const { payload, scan, nextSyncedHashes, nextAccountLedger } = await buildSyncPayload({
     deviceId,

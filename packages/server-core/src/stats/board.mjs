@@ -2,6 +2,7 @@
 
 import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
@@ -35,12 +36,27 @@ import {
   resolveMemberCap,
 } from './caps-lock.mjs';
 
+function emptySourceTotals() {
+  return Object.fromEntries(USAGE_SOURCES.map((source) => [source + 'Usd', 0]));
+}
+
+function sourceBreakdown(totals, pctSuffix = 'Pct') {
+  const total = Object.values(totals).reduce((sum, usd) => sum + usd, 0);
+  const result = {};
+  for (const source of USAGE_SOURCES) {
+    const usd = totals[source + 'Usd'];
+    result[source + 'Usd'] = roundUsd(usd);
+    result[source + pctSuffix] = total ? roundPct(100 * usd / total) : 0;
+  }
+  return result;
+}
+
 export async function buildBoardPayload(
   db,
   { period = 'today', from = '', to = '', source = 'all', envDefaults = {}, now = Date.now() } = {},
 ) {
   const settings = await loadSettings(db, envDefaults);
-  const sourceFilter = ['desktop', 'cli'].includes(source) ? source : 'all';
+  const sourceFilter = USAGE_SOURCES.includes(source) ? source : 'all';
   const offsetMs = (Number(settings.timezoneOffsetMin) || 0) * 60 * 1000;
   const win = getPeriodWindow(period, {
     now,
@@ -143,7 +159,7 @@ export async function buildBoardPayload(
       steps: 0,
       devices: new Set(),
       models: new Map(),
-      sources: { desktop: 0, cli: 0 },
+      sources: emptySourceTotals(),
       lastSeenAt: m.last_seen_at || null,
       lastClientKind: m.last_client_kind || null,
       lastClientVersion: m.last_client_version || null,
@@ -177,8 +193,7 @@ export async function buildBoardPayload(
       usd: 0,
       tokens: 0,
       steps: 0,
-      desktopUsd: 0,
-      cliUsd: 0,
+      ...emptySourceTotals(),
       _members: new Map(),
     });
   }
@@ -195,8 +210,7 @@ export async function buildBoardPayload(
   let totalCacheSavedUsd = 0;
   let totalTokens = 0;
   let totalSteps = 0;
-  let totalDesktopUsd = 0;
-  let totalCliUsd = 0;
+  const sourceTotals = emptySourceTotals();
   let cycleUsedUsd = 0;
   let prevTotalUsd = 0;
   let prevTotalTokens = 0;
@@ -222,7 +236,7 @@ export async function buildBoardPayload(
   };
 
   for (const b of buckets || []) {
-    const src = b.source === 'cli' ? 'cli' : 'desktop';
+    const src = normalizeUsageSource(b.source);
     if (sourceFilter !== 'all' && src !== sourceFilter) continue;
 
     const inHourly = hourlyMap.has(b.bucket_hour_ms);
@@ -260,8 +274,7 @@ export async function buildBoardPayload(
         dSlot.usd = roundUsd(dSlot.usd + usd);
         dSlot.tokens += tok;
         dSlot.steps += steps;
-        if (src === 'cli') dSlot.cliUsd = roundUsd(dSlot.cliUsd + usd);
-        else dSlot.desktopUsd = roundUsd(dSlot.desktopUsd + usd);
+        dSlot[src + 'Usd'] = roundUsd(dSlot[src + 'Usd'] + usd);
         addSlotMember(dSlot, memberObj, usd, tok);
       }
     }
@@ -291,13 +304,8 @@ export async function buildBoardPayload(
     memberObj.usedTokens += tok;
     memberObj.steps += steps;
     memberObj.devices.add(b.device_id);
-    if (src === 'cli') {
-      memberObj.sources.cli += usd;
-      totalCliUsd += usd;
-    } else {
-      memberObj.sources.desktop += usd;
-      totalDesktopUsd += usd;
-    }
+    memberObj.sources[src + 'Usd'] += usd;
+    sourceTotals[src + 'Usd'] += usd;
 
     memberObj.models.set(modName, roundUsd((memberObj.models.get(modName) || 0) + usd));
     const gm = globalModels.get(modName) || {
@@ -432,10 +440,6 @@ export async function buildBoardPayload(
     const cacheDenom = agg.inputTokens + agg.cacheReadTokens;
     const cacheHitPct = cacheDenom > 0 ? Math.round((agg.cacheReadTokens / cacheDenom) * 1000) / 10 : 0;
     const estPlanSplit = monthlyPlanCost > 0 && totalUsd > 0 ? Math.round((monthlyPlanCost * (usedUsd / totalUsd)) * 100) / 100 : 0;
-    const srcTotal = agg.sources.desktop + agg.sources.cli;
-    const desktopPct = srcTotal > 0 ? roundPct((agg.sources.desktop / srcTotal) * 100) : 0;
-    const cliPct = srcTotal > 0 ? roundPct(Math.max(0, 100 - desktopPct)) : 0;
-
     const topModels = Array.from(agg.models.entries())
       .map(([model, usd]) => ({
         model,
@@ -507,12 +511,7 @@ export async function buildBoardPayload(
       lastMaskedIp: formatBoardIp(latestDev?.last_ip || '', maskPublicIp),
       lastCountry: latestDev?.last_country || '',
       lastCity: maskPublicIp ? '' : (latestDev?.last_city || ''),
-      sources: {
-        desktopUsd: roundUsd(agg.sources.desktop),
-        cliUsd: roundUsd(agg.sources.cli),
-        desktopPct,
-        cliPct,
-      },
+      sources: sourceBreakdown(agg.sources),
       topModels,
       lastSeenAt: agg.lastSeenAt,
       lastClientKind: agg.lastClientKind || latestDev?.client_kind || null,
@@ -561,9 +560,6 @@ export async function buildBoardPayload(
   const globalCacheDenom = totalInputTokens + totalCacheReadTokens;
   const globalCacheHitPct = globalCacheDenom > 0 ? Math.round((totalCacheReadTokens / globalCacheDenom) * 1000) / 10 : 0;
   const thinkingShareOfOutPct = totalOutputTokens > 0 ? roundPct((totalThinkingTokens / totalOutputTokens) * 100) : 0;
-  const globalSrcTotal = totalDesktopUsd + totalCliUsd;
-  const desktopSharePct = globalSrcTotal > 0 ? roundPct((totalDesktopUsd / globalSrcTotal) * 100) : 0;
-  const cliSharePct = globalSrcTotal > 0 ? roundPct(Math.max(0, 100 - desktopSharePct)) : 0;
 
   prevTotalUsd = roundUsd(prevTotalUsd);
   const deltaUsdPct = prevTotalUsd > 0 ? roundPct(((totalUsd - prevTotalUsd) / prevTotalUsd) * 100) : null;
@@ -718,10 +714,7 @@ export async function buildBoardPayload(
       totalTokens,
       cacheHitPct: globalCacheHitPct,
       cacheSavedUsd: totalCacheSavedUsd,
-      desktopUsd: roundUsd(totalDesktopUsd),
-      cliUsd: roundUsd(totalCliUsd),
-      desktopSharePct,
-      cliSharePct,
+      ...sourceBreakdown(sourceTotals, 'SharePct'),
     },
     members,
     hourly: hourlyList,
@@ -890,7 +883,7 @@ export async function buildMemberDetailPayload(
 
   const models = new Map();
   const deviceMap = new Map();
-  const sources = { desktopUsd: 0, cliUsd: 0 };
+  const sources = emptySourceTotals();
   let periodUsd = 0;
   let periodInputUsd = 0;
   let periodOutputUsd = 0;
@@ -943,20 +936,15 @@ export async function buildMemberDetailPayload(
     const devId = String(b.device_id || 'unknown');
     const dev = deviceMap.get(devId) || {
       deviceId: devId,
-      desktopUsd: 0,
-      cliUsd: 0,
+      ...emptySourceTotals(),
       totalUsd: 0,
       tokens: 0,
       steps: 0,
       lastUpdatedAt: 0,
     };
-    if (b.source === 'cli') {
-      sources.cliUsd = roundUsd(sources.cliUsd + usd);
-      dev.cliUsd = roundUsd(dev.cliUsd + usd);
-    } else {
-      sources.desktopUsd = roundUsd(sources.desktopUsd + usd);
-      dev.desktopUsd = roundUsd(dev.desktopUsd + usd);
-    }
+    const sourceKey = normalizeUsageSource(b.source) + 'Usd';
+    sources[sourceKey] = roundUsd(sources[sourceKey] + usd);
+    dev[sourceKey] = roundUsd(dev[sourceKey] + usd);
     dev.totalUsd = roundUsd(dev.totalUsd + usd);
     dev.tokens += tok;
     dev.steps += steps;
@@ -1013,8 +1001,7 @@ export async function buildMemberDetailPayload(
     if (!deviceMap.has(kd.device_id)) {
       deviceMap.set(kd.device_id, {
         deviceId: kd.device_id,
-        desktopUsd: 0,
-        cliUsd: 0,
+        ...emptySourceTotals(),
         totalUsd: 0,
         tokens: 0,
         steps: 0,
@@ -1044,9 +1031,6 @@ export async function buildMemberDetailPayload(
       };
     })
     .sort((a, b) => b.totalUsd - a.totalUsd || b.lastUpdatedAt - a.lastUpdatedAt);
-  const srcTotal = sources.desktopUsd + sources.cliUsd;
-  sources.desktopPct = srcTotal > 0 ? roundPct((sources.desktopUsd / srcTotal) * 100) : 0;
-  sources.cliPct = srcTotal > 0 ? roundPct(Math.max(0, 100 - sources.desktopPct)) : 0;
 
   const daily7dList = Array.from(dailyMap.values());
   const daily7dTotalUsd = daily7dList.reduce((s, d) => s + (Number(d.usd) || 0), 0);
@@ -1148,7 +1132,7 @@ export async function buildMemberDetailPayload(
       cacheHitPct,
       cacheSavedUsd: periodCacheSavedUsd,
     },
-    sources,
+    sources: sourceBreakdown(sources),
     quota,
     caps,
     hourly: Array.from(hourlyMap.values()),
@@ -1192,6 +1176,9 @@ export function buildBoardCsv(board) {
     'Top Models',
     'Cache Hit %',
     ...(hasPlanSplit ? [`Plan Split (${cur})`] : []),
+    'Orca USD',
+    'T3 Code USD',
+    'ACP USD',
   ];
   const lines = [header.map(csvCell).join(',')];
   for (const m of board.members || []) {
@@ -1220,6 +1207,9 @@ export function buildBoardCsv(board) {
         modelsStr,
         Number(m.cacheHitPct || 0).toFixed(1),
         ...(hasPlanSplit ? [Number(m.estPlanSplit || 0).toFixed(2)] : []),
+        Number(m.sources?.orcaUsd || 0).toFixed(4),
+        Number(m.sources?.t3codeUsd || 0).toFixed(4),
+        Number(m.sources?.acpUsd || 0).toFixed(4),
       ]
         .map(csvCell)
         .join(','),

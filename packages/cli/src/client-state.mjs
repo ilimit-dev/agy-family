@@ -96,6 +96,26 @@ export function assertCurrentClient(cfg, home) {
   if (!current || current.url !== cfg.url || current.token !== cfg.token || current.joinedAt !== cfg.joinedAt) {
     throw new Error('Family membership changed during sync.');
   }
+  return current;
+}
+
+// Resolve the binding before reading usage. A response to an upload is too late
+// to keep another account's counters and session watermarks on the device.
+export async function refreshSyncBinding(cfg, home, deviceId, fetchFn) {
+  const identity = await fetchMemberIdentity({ url: cfg.url, token: cfg.token, deviceId, fetchFn });
+  const current = assertCurrentClient(cfg, home);
+  if (current.memberId && current.memberId !== identity.memberId) throw new Error('Family membership changed during sync.');
+  const previous = normalizeSha256Hex(current.expectedEmailHash || cfg.expectedEmailHash);
+  const expected = identity.expectedEmailHash || previous;
+  if (expected !== previous || !current.memberId) {
+    const dir = clientConfigDir(home);
+    if (previous && expected !== previous) {
+      rmSync(join(dir, 'account-ledger.json'), { force: true });
+      rmSync(join(dir, 'synced-hashes.json'), { force: true });
+    }
+    writeJsonAtomic(join(dir, 'client.json'), { ...current, memberId: identity.memberId, expectedEmailHash: expected }, 0o600);
+  }
+  Object.assign(cfg, { memberId: identity.memberId, expectedEmailHash: expected });
 }
 
 export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent }) {

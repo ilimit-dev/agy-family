@@ -4201,3 +4201,51 @@ test('quota early-reset guard v0.6.52: newer resetless 100% supersedes stale une
 
   db.close();
 });
+
+test('hosted usage retains its source on the board and respects the server account binding', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const key = crypto.randomUUID();
+  const app = createApp({ db, adminKey: key });
+  const call = (path, options) => app(new Request('http://localhost' + path, options));
+  const created = await call('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': key }, body: JSON.stringify({ name: 'Fixture' }),
+  });
+  const member = await created.json();
+  const sync = (body) => call('/api/sync', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + member.token }, body: JSON.stringify(body),
+  });
+  const hourMs = Date.now();
+  const buckets = ['orca', 't3code', 'acp'].map((source) => ({
+    hourMs, source, model: 'Gemini 4 Neon', inputTokens: 1_000_000, steps: 1,
+  }));
+  assert.equal((await sync({ deviceId: 'first', buckets })).status, 200);
+  for (const source of ['orca', 't3code', 'acp']) {
+    const board = await (await call('/api/board?period=7d&source=' + source)).json();
+    assert.equal(board.source, source);
+    assert.equal(board.members[0].steps, 1);
+    assert.equal(board.members[0].sources[source + 'Pct'], 100);
+    assert.equal(board.members[0].sources.desktopUsd, 0);
+  }
+  const detail = await (await call('/api/board/member/' + member.member.id + '?period=7d')).json();
+  assert.equal(detail.sources.orcaPct, 33.3);
+  assert.equal(detail.sources.t3codePct, 33.3);
+
+  assert.equal(detail.sources.acpPct, 33.3);
+  const csv = await (await call('/api/board/export.csv?period=7d&source=acp')).text();
+  const [header, row] = csv.trim().split(/\r?\n/).map((line) => line.split(','));
+  assert.equal(row[header.indexOf('ACP USD')], '3.0000');
+  assert.equal(row[header.indexOf('Orca USD')], '0.0000');
+  assert.equal(row[header.indexOf('T3 Code USD')], '0.0000');
+
+  // Simulate a client that has not yet received the newly configured binding.
+  const expected = 'a'.repeat(64);
+  await db.run('UPDATE members SET expected_email_hash = ? WHERE id = ?', [expected, member.member.id]);
+  const stale = await sync({ deviceId: 'second', buckets, account: { emailHash: expected, status: 'unbound' },
+    odometer: { dbFiles: 2, allTimeSteps: 2, allTimeTokens: 2_000_000 }, usageThroughAt: hourMs });
+  assert.equal(stale.status, 200);
+  for (const table of ['usage_buckets', 'device_odometers', 'device_sync_coverage']) {
+    const saved = await db.get('SELECT COUNT(*) AS n FROM ' + table + ' WHERE device_id = ?', ['second']);
+    assert.equal(saved.n, 0);
+  }
+});
