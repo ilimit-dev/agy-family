@@ -1,0 +1,90 @@
+{
+  "now": 1760000000000,
+  "artifact": "Zml4ZWQgcmVsZWFzZSB2MQ==",
+  "pins": {
+    "rootVersion": 1,
+    "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
+    "builder": "MCowBQYDK2VwAyEA0W+zah83gnpps32lruWlPl0BCa67FQMT9gvU6PVZTgg="
+  },
+  "trust": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 13,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
+      "keyVersion": 7,
+      "key": "MCowBQYDK2VwAyEA2+q9JZEklrFpK4tnynv029duneNkedfUa5ixpaZJwtg=",
+      "retiredKeys": []
+    },
+    "signature": "Db2wjrTsS6dUhaNdXEmVtALKezFhboptpE7ju/ZV2aJwrzKxkMp0IvwjUMg/+34lGwGl0oZcRRN1euOQt5ZdAg=="
+  },
+  "manifest": {
+    "body": {
+      "schemaVersion": 1,
+      "repository": "https://github.com/ilimit-dev/agy-family",
+      "packageName": "agy-family",
+      "version": "1.2.3",
+      "engines": ">=22.13.0",
+      "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f",
+      "length": 16,
+      "publishedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "sequence": 2,
+      "keyId": "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61",
+      "trustEpoch": 13
+    },
+    "signature": "gzQa/fGzZPjWgP2bD1HSkS/pSBers/g8DbhHkkWSqM7rV0bCpwe9Opj+19VEvqBgczmyByY/aiK0nwQUyHXLDg=="
+  },
+  "provenance": {
+    "body": {
+      "schemaVersion": 1,
+      "repository": "https://github.com/ilimit-dev/agy-family",
+      "packageName": "agy-family",
+      "version": "1.2.3",
+      "engines": ">=22.13.0",
+      "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f"
+    },
+    "signature": "qjKr1CvtcMR1YOjCr7rD/Q0EJvUyGBtbAgEybeu5y4/NhYLTsGOwJtuyIkMy/gL4RsAKspR0CHwLgXbQMULwAw=="
+  },
+  "event": {
+    "type": "client.update",
+    "targetVersion": "1.2.3",
+    "releaseDigest": "sha256:92d9f153845cc66ad6feb51fb6aaa9c59331238732643986e25c05db6de65fe4",
+    "trustEpoch": 13
+  },
+  "invalidSignature": "smfUChtP7SgZOzW8svCLjRoACUVkPLws27E8MySdNOWuHi66Is5HRIEeW1zrwYo4QTmni/DqT5ULbWnHFgbQCA==",
+  "paused": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 14,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
+      "keyVersion": 8,
+      "key": null,
+      "retiredKeys": [
+        "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61"
+      ]
+    },
+    "signature": "Vji4keaJix1kSsYqEbpBeaaM4201XKo3Lvqx9wcx5ffBV1UAzny7JR7Fn3s1iixuc64wkIM7te3eIedYiAY+CA=="
+  },
+  "invalidEmptyKey": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 14,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
+      "keyVersion": 8,
+      "key": "",
+      "retiredKeys": [
+        "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61"
+      ]
+    },
+    "signature": "0W1EM0K3hvpR7/lXCsDjyGlPGU62QhnwcyLezCj8eQZ9MqvY2ehNTAcmZdjEXz30exGwD0MCq1OyTa5O/voCAg=="
+  }
+}

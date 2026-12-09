@@ -1,0 +1,39 @@
+name: Publish test trust
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'ilimit-dev/agy-family' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: test-channel-publish
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish offline-signed trust with a conditional write
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGY_TEST_PINS: ${{ vars.AGY_TEST_PINS }}
+          AGY_TEST_TRUST_CHANNEL: ${{ vars.AGY_TEST_TRUST_CHANNEL }}
+        run: |
+          printf '%s' "$AGY_TEST_PINS" > packages/cli/src/test-release-pins.json
+          repo="repos/$GITHUB_REPOSITORY"
+          branch=test-channel-trust
+          if ! gh api "$repo/git/ref/heads/$branch" --silent; then
+            gh api -X POST "$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA" --silent
+          fi
+          path="$repo/contents/trust.json"
+          previous=()
+          condition=()
+          if gh api "$path?ref=$branch" > "$RUNNER_TEMP/blob.json"; then
+            jq -r .content "$RUNNER_TEMP/blob.json" | base64 -d > "$RUNNER_TEMP/previous.json"
+            previous=("$RUNNER_TEMP/previous.json")
+            condition=(-f "sha=$(jq -r .sha "$RUNNER_TEMP/blob.json")")
+          fi
+          node scripts/publish-test-trust.mjs "$RUNNER_TEMP/trust.json" "${previous[@]}"
+          gh api -X PUT "$path" -f branch="$branch" -f message="chore: 更新测试通道信任状态" \
+            -f "content=$(base64 -w0 "$RUNNER_TEMP/trust.json")" "${condition[@]}" --silent

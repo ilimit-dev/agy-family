@@ -11,32 +11,77 @@ permissions:
   id-token: write
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm test
 
-      - name: Run full test suite
-        run: npm test
+  release:
+    if: github.repository == 'ilimit-dev/agy-family' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: test
+    env:
+      GH_REPO: ilimit-dev/agy-family
+    runs-on: ubuntu-latest
+    concurrency:
+      group: test-channel-publish
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
-      - name: Create or update GitHub Release
+      - name: Build and verify the test-channel release bundle
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGY_TEST_PINS: ${{ vars.AGY_TEST_PINS }}
+          GH_TOKEN: ${{ github.token }}
+          AGY_TEST_SIGNER_PKCS8: ${{ secrets.AGY_TEST_SIGNER_PKCS8 }}
+          AGY_TEST_BUILDER_PKCS8: ${{ secrets.AGY_TEST_BUILDER_PKCS8 }}
         run: |
+          printf '%s' "$AGY_TEST_PINS" > packages/cli/src/test-release-pins.json
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/trust.json?ref=test-channel-trust" > "$RUNNER_TEMP/trust.json"
           VER=$(node -p "require('./package.json').version")
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            TAG="v${VER}"
+          TAG="v$VER"
+          if [[ "$GITHUB_REF_TYPE" = tag && "$GITHUB_REF_NAME" != "$TAG" ]]; then
+            echo "Tag and package version differ" >&2
+            exit 1
           fi
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --title "agy-family ${TAG}" \
-              --generate-notes
+          prior=()
+          exists=false
+          if gh release view "$TAG" --json assets > "$RUNNER_TEMP/assets.json"; then
+            exists=true
+            if jq -e '.assets | any(.name == "release.json")' "$RUNNER_TEMP/assets.json" >/dev/null; then
+              jq -e '[.assets[] | select(.name == "artifact.tgz" and .size <= 16777216
+                or .name == "release.json" and .size <= 65536)] | length == 2' "$RUNNER_TEMP/assets.json"
+              dir="$RUNNER_TEMP/published"
+              gh release download "$TAG" --dir "$dir" -p artifact.tgz -p release.json
+              node scripts/verify-test-bundle.mjs --restore-event "$dir"
+              prior=("$dir")
+            fi
           fi
+          bundle="$RUNNER_TEMP/test-release"
+          node scripts/build-test-release.mjs "$bundle" "$RUNNER_TEMP/trust.json" "${prior[@]}"
+          node scripts/reserve-test-release.mjs "$bundle" "${prior[@]}"
+          if [[ "$exists" == false ]]; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "agy-family ${TAG}" --generate-notes
+          fi
+          node scripts/reserve-test-release.mjs "$bundle" --check-trust
+          node scripts/upload-test-assets.mjs "$TAG" "$bundle" "${prior[@]}"
+          echo "Control event: $(basename "$bundle"/event-*.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare npm for trusted publishing
+        if: vars.NPM_OIDC_PUBLISH == 'true'
+        run: npm install -g npm@latest
+
+      - name: Confirm authorization before npm upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/reserve-test-release.mjs "$RUNNER_TEMP/test-release" --check-trust
 
       - name: Publish CLI package to npm (supports OIDC Trusted Publishing or NPM_TOKEN)
         env:
@@ -44,13 +89,12 @@ jobs:
           NPM_OIDC_PUBLISH: ${{ vars.NPM_OIDC_PUBLISH }}
         run: |
           if [ "$NPM_OIDC_PUBLISH" = "true" ]; then
-            npm install -g npm@latest
             npm --version
             unset NODE_AUTH_TOKEN
-            npm publish --provenance --access public
+            npm publish "$RUNNER_TEMP/test-release/artifact.tgz" --provenance --access public
           elif [ -n "$NODE_AUTH_TOKEN" ]; then
             echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
-            npm publish --provenance --access public
+            npm publish "$RUNNER_TEMP/test-release/artifact.tgz" --provenance --access public
             rm -f .npmrc
           else
             echo "Neither NPM_OIDC_PUBLISH=true nor NPM_TOKEN is configured; skipping npm publish."

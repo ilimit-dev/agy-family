@@ -6,6 +6,8 @@ import { randomHex, sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { UPDATE_SCHEMA } from '../packages/server-core/src/update-schema.mjs';
 import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import { createD1Adapter } from '../packages/worker/src/index.mjs';
+import { TestReleaseVerifier } from '../packages/cli/src/trusted-release.mjs';
+import { testRelease } from './fixtures/test-release.mjs';
 import { createMockD1Binding } from './fixtures/d1.mjs';
 
 test('runtime schema matches the numbered Worker migration', () => {
@@ -58,7 +60,10 @@ for (const backend of backends) {
     const target = { machineId, epoch: 1 };
     const proof = randomHex(32);
     const challenge = await sha256Hex(proof);
-    const payload = { type: 'client.update', targetVersion: '1.2.3-rc.1+test', releaseDigest: 'sha256:' + randomHex(32), trustEpoch: 1 };
+    const signed = testRelease(Buffer.from('delivery fixture'), {
+      name: 'agy-family', version: '1.2.3-rc.1+test', engines: {node: '>=22.13.0'},
+    });
+    const payload = signed.release.event;
     const otherMachine = { machineId: randomHex(), epoch: 1 };
     const input = { eventId, targets: [target, otherMachine], payload };
     await call(events, input, {}, 401);
@@ -140,6 +145,11 @@ for (const backend of backends) {
     const { type, targetVersion, releaseDigest, trustEpoch } = delivery;
     assert.deepEqual({ type, targetVersion, releaseDigest, trustEpoch }, payload);
     assert.equal(delivery.eventId, eventId);
+    const verifier = new TestReleaseVerifier(':memory:', {bootstrap: signed.bootstrap});
+    t.after(() => verifier.close());
+    verifier.refresh(signed.trust);
+    assert.deepEqual(verifier.verifyRelease({...signed.release, event: delivery}), signed.release.artifact);
+
     const claim = poll + '/' + delivery.eventId + '/claim';
     const acks = poll + '/' + delivery.eventId + '/acks';
     const lease = { claimId: randomHex(), attempt: delivery.attempt };
