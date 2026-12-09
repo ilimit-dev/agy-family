@@ -1,10 +1,10 @@
 // Protocol v1 control records share the D1/SQLite adapter and never write member data.
+import { isReleaseVersion } from '../../../core/src/release-version.mjs';
 import { randomToken, sha256Hex } from '../crypto.mjs';
 import { adminJsonRes, extractBearer, readJsonBody } from '../http-utils.mjs';
 
 const id = /^[a-f0-9]{32}$/;
 const hash = /^[a-f0-9]{64}$/;
-const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 const matches = (value, re) => typeof value === 'string' && value.trim() === value && re.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const reply = (body, status = 200) => adminJsonRes({ updateProtocol: 1, ...body }, status);
@@ -28,7 +28,7 @@ function eventInput(b) {
       || !Array.isArray(b.targets) || !b.targets.length || b.targets.length > 64) return null;
   const p = b.payload;
   if (!only(p, ['type', 'targetVersion', 'releaseDigest', 'trustEpoch']) || p.type !== 'client.update'
-      || !matches(p.targetVersion, semver) || p.targetVersion.length > 128
+      || !isReleaseVersion(p.targetVersion)
       || !matches(p.releaseDigest, /^sha256:[0-9a-f]{64}$/) || !positive(p.trustEpoch)) return null;
   if (!b.targets.every((t) => only(t, ['machineId', 'epoch']) && matches(t.machineId, id) && positive(t.epoch))) return null;
   const targets = b.targets.map(({ machineId, epoch }) => ({ machineId, epoch }))

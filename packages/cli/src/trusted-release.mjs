@@ -1,0 +1,139 @@
+// Protocol v1 has flat signed records. All counters and times are positive safe integers.
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { isReleaseVersion } from '../../core/src/release-version.mjs';
+
+const repo = 'https://github.com/ilimit-dev/agy-family';
+const day = 86_400_000;
+const positive = n => Number.isSafeInteger(n) && n > 0;
+function check(ok, reason) {
+  if (!ok) throw new Error(reason);
+}
+function fields(record, names) {
+  const required = names.split(' ');
+  check(record && typeof record === 'object' && !Array.isArray(record)
+    && Object.keys(record).length === required.length
+    && required.every(k => Object.hasOwn(record, k)), 'invalid schema');
+}
+
+// Fixed ASCII field names sort by code unit. No floats, arrays or nested signed data.
+export function canonical(record) {
+  const keys = Object.keys(record).sort();
+  check(keys.every(k => typeof record[k] === 'string' || positive(record[k])), 'invalid scalar');
+  return Buffer.from(JSON.stringify(Object.fromEntries(keys.map(k => [k, record[k]]))));
+}
+export const digest = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+
+function publicKey(encoded) {
+  const der = Buffer.from(encoded, 'base64');
+  const key = createPublicKey({key: der, format: 'der', type: 'spki'});
+  check(key.asymmetricKeyType === 'ed25519' && key.export({format: 'der', type: 'spki'}).toString('base64') === encoded, 'invalid key');
+  return key;
+}
+function signed(kind, body, signature, key) {
+  const sig = Buffer.from(signature, 'base64');
+  check(sig.length === 64 && sig.toString('base64') === signature
+    && verify(null, Buffer.concat([Buffer.from('agy-family/v1/' + kind + '\n'), canonical(body)]), publicKey(key), sig), 'invalid ' + kind + ' signature');
+}
+function fresh(issued, expires, now, ttl) {
+  check(positive(issued) && positive(expires) && issued <= now && now < expires && expires - issued <= ttl, 'stale or future metadata');
+}
+function compatible(version, range) {
+  check(typeof range === 'string' && range.startsWith('>='), 'unsupported engines');
+  const min = range.slice(2);
+  for (const v of [min, version]) check(isReleaseVersion(v) && /^\d+\.\d+\.\d+$/.test(v), 'unsupported Node version');
+  const a = version.split('.').map(BigInt), b = min.split('.').map(BigInt);
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
+}
+
+// The caller supplies a protected database path. Bootstrap is explicit, test-only and one-time.
+// Production provisioning and OS access controls belong to the machine updater.
+export class TestReleaseVerifier {
+  #db;
+  constructor(path, {bootstrap} = {}) {
+    this.#db = new DatabaseSync(path, {timeout: 5000, readOnly: false});
+    try {
+      if (bootstrap) {
+        publicKey(bootstrap.root);
+        publicKey(bootstrap.builder);
+        check(bootstrap.root !== bootstrap.builder, 'roles must be distinct');
+        this.#db.exec('BEGIN IMMEDIATE; CREATE TABLE trust_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL); CREATE TABLE retired (key TEXT PRIMARY KEY)');
+        this.#db.prepare('INSERT INTO trust_state VALUES (1,?)').run(JSON.stringify({
+          root: bootstrap.root, builder: bootstrap.builder, rootVersion: 1, trustEpoch: 0, keyVersion: 0, sequence: 0,
+        }));
+        this.#db.exec('COMMIT');
+      }
+      this.#db.prepare('SELECT value FROM trust_state WHERE id=1').get();
+    } catch (err) { this.#db.close(); throw err; }
+  }
+  close() { this.#db.close(); }
+
+  #update(action) {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const state = JSON.parse(this.#db.prepare('SELECT value FROM trust_state WHERE id=1').get().value);
+      const result = action(state, Date.now());
+      this.#db.prepare('UPDATE trust_state SET value=? WHERE id=1').run(JSON.stringify(state));
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (err) { this.#db.exec('ROLLBACK'); throw err; }
+  }
+
+  // Commit revocation even if the subsequent manifest or download is rejected.
+  refresh({body: t, signature, previousSignature}) {
+    this.#update((s, now) => {
+      fields(t, 'schemaVersion trustEpoch issuedAt expiresAt rootVersion root keyVersion key');
+      check(t.schemaVersion === 1 && [t.trustEpoch,t.rootVersion,t.keyVersion].every(positive), 'invalid trust counters');
+      fresh(t.issuedAt, t.expiresAt, now, day);
+      check(t.trustEpoch >= s.trustEpoch && t.rootVersion >= s.rootVersion && t.keyVersion >= s.keyVersion, 'trust rollback');
+      const id = digest(canonical(t));
+      if (t.trustEpoch === s.trustEpoch) check(id === s.trustDigest, 'trust epoch conflict');
+      // Root transitions require both old and new signatures over the identical document.
+      if (t.root !== s.root) {
+        check(t.rootVersion === s.rootVersion + 1, 'root generation');
+        signed('trust', t, previousSignature, s.root);
+      } else check(t.rootVersion === s.rootVersion, 'root generation');
+      signed('trust', t, signature, t.root);
+      if (t.key) publicKey(t.key);
+      check(typeof t.key === 'string' && ![t.root,s.builder].includes(t.key) && t.root !== s.builder, 'invalid signer role');
+      if (s.keyVersion) check(t.key === s.key ? t.keyVersion === s.keyVersion : t.keyVersion > s.keyVersion, 'key generation');
+      for (const old of [s.root !== t.root && s.root, s.key !== t.key && s.key]) {
+        if (old) this.#db.prepare('INSERT INTO retired VALUES (?)').run(old);
+      }
+      for (const key of [t.root,t.key]) check(!this.#db.prepare('SELECT key FROM retired WHERE key=?').get(key), 'retired key');
+      Object.assign(s, t, {trustDigest: id});
+    });
+  }
+
+  // Supply the exact downloaded bytes; success authorizes only this returned copy.
+  verifyRelease({event, manifest, provenance, artifact}) {
+    check(artifact instanceof Uint8Array, 'expected artifact bytes');
+    const bytes = Buffer.from(artifact);
+    return this.#update((s, now) => {
+      fresh(s.issuedAt, s.expiresAt, now, day);
+      check(s.key, 'signing revoked');
+      const m = manifest.body;
+      fields(m, 'schemaVersion packageName version tarballSha256 length engines publishedAt expiresAt sequence keyId trustEpoch repository');
+      check(m.schemaVersion === 1 && isReleaseVersion(m.version) && positive(m.sequence) && positive(m.length), 'invalid manifest');
+      check(m.keyId === digest(Buffer.from(s.key, 'base64')), 'unknown signing key');
+      signed('manifest', m, manifest.signature, s.key);
+      fresh(m.publishedAt, m.expiresAt, now, 7 * day);
+      const id = digest(canonical(m));
+      check(event.type === 'client.update' && event.targetVersion === m.version && event.releaseDigest === id
+        && event.trustEpoch === m.trustEpoch && m.trustEpoch === s.trustEpoch, 'event mismatch');
+      check(m.sequence > s.sequence || (m.sequence === s.sequence && id === s.releaseDigest), 'release rollback or conflict');
+      check(m.packageName === 'agy-family' && m.repository === repo, 'unexpected package or repository');
+      check(compatible(process.versions.node, m.engines), 'incompatible Node');
+      check(bytes.length === m.length && digest(bytes) === m.tarballSha256, 'artifact integrity');
+
+      // An independently pinned test builder binds the artifact to its source and package.
+      const p = provenance.body;
+      fields(p, 'schemaVersion repository packageName version engines tarballSha256');
+      signed('build', p, provenance.signature, s.builder);
+      for (const k of Object.keys(p)) check(p[k] === m[k], 'provenance mismatch');
+      Object.assign(s, {sequence: m.sequence, releaseDigest: id});
+      return bytes;
+    });
+  }
+}

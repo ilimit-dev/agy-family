@@ -59,3 +59,5 @@ Node 参考实现位于 `packages/cli/src/profile-association.mjs`。机器宿�
 | 426 | CLIENT_VERSION_TOO_OLD | 业务 sync 返回 updateRequired=true，控制路由继续提供服务 |
 
 现有公共层对错误 JSON 返回 400、超大请求返回 413。管理员鉴权沿用原有 401、403、429、503 响应体。机器正常每 180 秒轮询并错峰，网络错误应退避。发布、领取和回执应持久化各自幂等键后再请求。参见 [状态机](state-machine.md)。
+
+PR2 的 releaseDigest、trustEpoch、发行序号和签名输入见[可信发行 v1](trusted-release-v1.md)。
