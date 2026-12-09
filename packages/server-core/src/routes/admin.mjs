@@ -50,7 +50,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   const authErr = await auth.requireAdmin(request, now, url);
   if (authErr) return authErr;
 
-  const updates = await handleUpdateAdmin({ request, path, db, now });
+  const updates = await handleUpdateAdmin({ request, path, db, now, initUpdateSchema: ctx.initUpdateSchema });
   if (updates) return updates;
 
   if (request.method === 'GET' && path === '/api/admin/overview') {

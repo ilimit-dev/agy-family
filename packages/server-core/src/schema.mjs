@@ -6,8 +6,7 @@ import { UPDATE_SCHEMA } from './update-schema.mjs';
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
 
-export const SCHEMA_STATEMENTS = Object.freeze([
-  ...UPDATE_SCHEMA,
+const BUSINESS_SCHEMA = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -202,6 +201,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions (expires_at)`,
 ]);
 
+export const SCHEMA_STATEMENTS = Object.freeze([...UPDATE_SCHEMA, ...BUSINESS_SCHEMA]);
+
 export const DEFAULT_SETTINGS = Object.freeze({
   boardTitle: 'Antigravity 家庭组',
   defaultDailyCapUsd: 10,
@@ -228,15 +229,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   overQuotaAction: 'notify',
 });
 
-export async function ensureSchema(db) {
+export async function ensureSchema(db, { businessOnly = false } = {}) {
   // Cold Worker requests share D1's query budget with the actual route. Only build
   // missing objects; keep IF NOT EXISTS for concurrent initializers.
   const existing = new Set((await db.all("SELECT name FROM sqlite_master WHERE type IN ('table','index')"))
     .map((row) => row.name));
-  for (const sql of SCHEMA_STATEMENTS) {
+  const missing = [];
+  for (const sql of businessOnly ? BUSINESS_SCHEMA : SCHEMA_STATEMENTS) {
     const object = sql.match(/^CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/);
-    if (!object || !existing.has(object[1])) await db.run(sql);
+    if (!object || !existing.has(object[1])) missing.push({ sql });
   }
+  await db.batch(missing);
 
   // Current CREATE statements already contain these columns. Older installs need
   // only the missing ALTERs, including when two Worker isolates migrate together.

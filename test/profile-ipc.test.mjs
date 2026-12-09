@@ -33,3 +33,25 @@ test('a member associates a profile over a private inherited IPC descriptor', as
   assert.equal(mapping.machine_id, machineId);
   assert.equal(mapping.member_device_id, profile.memberDeviceId);
 });
+
+for (const board of ['https://board.test', 'https://board.test/', 'https://board.test/team', 'https://board.test/team/']) {
+  test('member and machine Bearers stay under ' + board, async (t) => {
+    const base = board.replace(/\/$/, '');
+    const credential = randomToken('machine');
+    const paths = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      paths.push(String(url));
+      assert.equal(options.headers.Authorization, 'Bearer ' + credential);
+      assert.equal(options.redirect, 'error');
+      return Response.json({ proof: 'assoc_' + 'b'.repeat(48) });
+    });
+    const child = fork(new URL('./fixtures/associate-profile.mjs', import.meta.url), [], {
+      env: { TEST_PROFILE: JSON.stringify({ board, memberToken: 'test-member' }), TEST_EXPECTED_BASE: base },
+      execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    const [exit] = await Promise.all([once(child, 'exit'), answerProfileChallenge(child, { board, credential })]);
+    assert.deepEqual(paths, [base + '/api/client/machines/profile-proof']);
+    assert.equal(exit[0], 0);
+  });
+}

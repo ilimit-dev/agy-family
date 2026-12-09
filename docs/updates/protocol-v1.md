@@ -42,7 +42,7 @@ targetVersion 为不超过 128 字符的严格 SemVer 2.0.0，允许预发布与
 2. 用户组件仅将 challenge 发给本机机器组件。机器组件使用自己的凭据向已配置的看板换取单次 proof，再通过同一 IPC 通道交回用户组件。
 3. 用户组件以成员 Bearer 提交 proof。看板在同一事务内核验有效成员、匹配机器代次、期限和唯一配置，记录关联及审计。凭据轮换后以有效凭据继续，机器重新登记后须为新代次重新关联。重复消费返回 403。缺失或过期的未完成证明可重新申请。
 
-Node 参考实现位于 `packages/cli/src/profile-association.mjs`。机器宿主将已授权用户子进程的专属继承 IPC 句柄传给 `answerProfileChallenge`，用户组件运行 `associateProfile`。宿主负责按目标 OS 用户身份启动可信用户组件，并从子进程环境移除机器凭据。IPC 仅传挑战和证明，成员令牌直接提交给看板，机器端使用自身配置的看板地址。PR1 的双进程测试使用当前 OS 用户验证该通道；系统登录集成在后续平台工作包交付。
+Node 参考实现位于 `packages/cli/src/profile-association.mjs`。机器宿主将已授权用户子进程的专属继承 IPC 句柄传给 `answerProfileChallenge`，用户组件运行 `associateProfile`。宿主负责按目标 OS 用户身份启动可信用户组件，并从子进程环境移除机器凭据。IPC 仅传挑战和证明，成员令牌直接提交给看板，机器端使用自身配置的看板地址。成员端与机器端分别保留所配置的源和部署子路径，例如配置 https://board.test/team 时，凭据请求发往该源的 /team/api/client/ 下，HTTP 重定向会报错。PR1 的双进程测试使用当前 OS 用户验证该通道；系统登录集成在后续平台工作包交付。
 
 ## 错误与重试
 

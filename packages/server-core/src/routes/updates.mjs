@@ -83,17 +83,26 @@ async function changeEvent(db, action, eventId, b, now) {
   return changed(r) ? reply({ state, revision: b.revision + 1 }) : conflict();
 }
 
-export async function handleUpdateAdmin({ request, path, db, now }) {
+export async function handleUpdateAdmin({ request, path, db, now, initUpdateSchema }) {
   const machine = path.match(/^\/api\/admin\/machines\/([a-f0-9]{32})$/);
   if (request.method === 'GET' && machine) {
-    const enrollments = await db.all('SELECT epoch,enrolled_at,revoked_at FROM machine_enrollments WHERE machine_id=? ORDER BY epoch', [machine[1]]);
-    const history = await db.all('SELECT * FROM update_audit WHERE machine_id=? ORDER BY id', [machine[1]]);
-    const profiles = await db.all(`SELECT epoch,profile_id,member_id,member_device_id,associated_at FROM update_profile_proofs
-      WHERE machine_id=? AND associated_at IS NOT NULL ORDER BY epoch,profile_id`, [machine[1]]);
-    return reply({ machineId: machine[1], enrollments, profiles, audit: history });
+    await initUpdateSchema?.();
+    // All three collections reflect one read snapshot, even if a revocation commits concurrently.
+    const row = await db.get(`SELECT
+      (SELECT json_group_array(json_object('epoch',epoch,'enrolled_at',enrolled_at,'revoked_at',revoked_at))
+        FROM (SELECT * FROM machine_enrollments WHERE machine_id=? ORDER BY epoch)) AS enrollments,
+      (SELECT json_group_array(json_object('epoch',epoch,'profile_id',profile_id,'member_id',member_id,
+        'member_device_id',member_device_id,'associated_at',associated_at)) FROM
+        (SELECT * FROM update_profile_proofs WHERE machine_id=? AND associated_at IS NOT NULL ORDER BY epoch,profile_id)) AS profiles,
+      (SELECT json_group_array(json_object('id',id,'action',action,'event_id',event_id,'machine_id',machine_id,
+        'epoch',epoch,'at',at)) FROM (SELECT * FROM update_audit WHERE machine_id=? ORDER BY id)) AS audit`,
+    [machine[1], machine[1], machine[1]]);
+    return reply({ machineId: machine[1], enrollments: JSON.parse(row.enrollments),
+      profiles: JSON.parse(row.profiles), audit: JSON.parse(row.audit) });
   }
   const event = path.match(/^\/api\/admin\/update-events\/([a-f0-9]{32})(?:\/(pause|cancel|retry))?$/);
   if (request.method === 'GET' && event && !event[2]) {
+    await initUpdateSchema?.();
     // One SELECT gives the event, deliveries and audit the same SQLite/D1 snapshot.
     const row = await db.get(`SELECT e.*,
       (SELECT json_group_array(json_object('event_id',event_id,'machine_id',machine_id,'epoch',epoch,
@@ -113,6 +122,7 @@ export async function handleUpdateAdmin({ request, path, db, now }) {
   const revoke = path === '/api/admin/machines/revoke';
   if (!(tickets || revoke || event?.[2] || path === base || path === base + '/preview')) return null;
   const b = await readJsonBody(request, 16384);
+  await initUpdateSchema?.();
   if (event) return changeEvent(db, event[2], event[1], b, now);
   if (!tickets && !revoke) return publish(db, b, path.endsWith('/preview'), now);
   if (!matches(b?.machineId, id) || !positive(b.epoch)) return invalid();
@@ -249,17 +259,20 @@ async function machineProfileProof(db, b, credential, nowFn) {
   return changed(result) ? reply({ proof }, 201) : error('ASSOCIATION_DENIED', 403);
 }
 
-export async function handleUpdateClient({ request, path, db, now, nowFn, auth }) {
+export async function handleUpdateClient({ request, path, db, now, nowFn, auth, initUpdateSchema }) {
   if (request.method === 'POST' && ['/api/client/profiles/challenge', '/api/client/profiles/associate'].includes(path)) {
+    await initUpdateSchema?.();
     return memberProfile({ request, path, db, nowFn, auth });
   }
   if (!path.startsWith('/api/client/machines/') && !path.startsWith('/api/client/update-events')) return null;
   if (request.method === 'POST' && path === '/api/client/machines/enroll') {
+    await initUpdateSchema?.();
     return enroll(db, await readJsonBody(request, 4096), nowFn);
   }
   const token = extractBearer(request);
   const unauthorized = () => error('MACHINE_UNAUTHORIZED', 401);
   if (!matches(token, /^machine_[a-f0-9]{48}$/)) return unauthorized();
+  await initUpdateSchema?.();
   const credential = await sha256Hex(token);
   const machine = await db.get('SELECT machine_id,epoch FROM machine_enrollments WHERE credential_hash=? AND revoked_at IS NULL', [credential]);
   if (!machine) return unauthorized();

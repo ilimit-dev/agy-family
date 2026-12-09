@@ -39,11 +39,12 @@ export function createApp({
   fetchFn = globalThis.fetch,
   nowFn = () => Date.now(),
   autoMigrate = true,
+  initUpdateSchema,
   authRateLimit = { maxFailures: 5, windowMs: 120_000, lockMs: 60_000 },
 } = {}) {
   let migrated = false;
   const auth = createAuthHelpers({ db, adminKey, publicBaseUrl, authRateLimit });
-  const ctx = { db, adminKey, publicBaseUrl, envDefaults, runtime, fetchFn, auth };
+  const ctx = { db, adminKey, publicBaseUrl, envDefaults, runtime, fetchFn, auth, initUpdateSchema };
 
   async function initIfNeeded() {
     if (autoMigrate && !migrated) {
@@ -176,7 +177,7 @@ export function createApp({
         return jsonRes({ ...detail, serverVersion: SERVER_VERSION }, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
 
-      const updates = await handleUpdateClient({ request, path, db, now, nowFn, auth });
+      const updates = await handleUpdateClient({ request, path, db, now, nowFn, auth, initUpdateSchema });
       if (updates) return updates;
 
       const syncRes = await handleSyncRoute({ request, url, path, now, ctx });

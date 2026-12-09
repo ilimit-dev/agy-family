@@ -195,7 +195,31 @@ for (const backend of backends) {
     await call(poll + '/' + other + '/acks', ack, device, 409);
     const outstanding = await call(challengePath, { ...profile, profileId: randomHex() }, memberAuth, 201);
     const unconsumed = await call(proofPath, { challenge: outstanding.challenge }, device, 201);
-    await call('/api/admin/machines/revoke', target, admin);
+    // Revoke as soon as the reader obtains the enrollment data. Both the old
+    // multi-read path and a single SELECT pass this point before forming the HTTP response.
+    let revokedDuringRead = false;
+    const all = db.all.bind(db);
+    function revokeAfterEnrollment(select) {
+      return async (sql, params) => {
+        const result = await select(sql, params);
+        if (!revokedDuringRead && sql.includes('FROM machine_enrollments WHERE machine_id=? ORDER BY epoch')) {
+          revokedDuringRead = true;
+          await call('/api/admin/machines/revoke', target, admin);
+        }
+        return result;
+      };
+    }
+    db.get = revokeAfterEnrollment(read);
+    db.all = revokeAfterEnrollment(all);
+    const before = await call('/api/admin/machines/' + machineId, undefined, admin);
+    db.get = read;
+    db.all = all;
+    assert.ok(revokedDuringRead);
+    assert.equal(before.enrollments[0].revoked_at, null);
+    assert.ok(!before.audit.some((a) => a.action === 'revoke'));
+    const after = await call('/api/admin/machines/' + machineId, undefined, admin);
+    assert.ok(after.enrollments[0].revoked_at);
+    assert.ok(after.audit.some((a) => a.action === 'revoke'));
     await call(associate, { proof: unconsumed.proof }, memberAuth, 403);
     await call(poll, undefined, device, 401);
     const renewal = await issue(2);

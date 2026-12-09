@@ -3,7 +3,11 @@
 import { once } from 'node:events';
 
 async function post(board, path, token, fields) {
-  const url = new URL(path, board);
+  // All three endpoints live under the configured deployment, including reverse-proxy mounts.
+  const url = new URL(board);
+  url.pathname = url.pathname.replace(/\/$/, '') + path;
+  url.search = '';
+  url.hash = '';
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new Error('Profile association requires HTTPS or loopback.');
   }
