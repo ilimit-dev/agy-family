@@ -1,10 +1,13 @@
 // Unified SQLite / Cloudflare D1 schema.
 // Identical SQL works on both Cloudflare D1 and Node.js built-in node:sqlite.
 
+import { UPDATE_SCHEMA } from './update-schema.mjs';
+
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
 
 export const SCHEMA_STATEMENTS = Object.freeze([
+  ...UPDATE_SCHEMA,
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,

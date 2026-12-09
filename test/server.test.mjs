@@ -3222,6 +3222,7 @@ test('advanced anti-tamper v0.6.45: multi-drop time-slice correlation, anonymous
   });
   assert.equal(blockedOld.status, 426);
   const blockedOldJson = await blockedOld.json();
+  assert.equal(blockedOldJson.updateRequired, true);
   assert.equal(blockedOldJson.code, 'CLIENT_VERSION_TOO_OLD');
   assert.equal(blockedOldJson.minClientVersion, '0.6.45');
 

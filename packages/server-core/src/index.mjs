@@ -12,6 +12,7 @@ import {
 } from './http-utils.mjs';
 import { handleAdminRoute } from './routes/admin.mjs';
 import { createAuthHelpers, handleAuthRoute } from './routes/auth.mjs';
+import { handleUpdateClient } from './routes/updates.mjs';
 import { handleSyncRoute } from './routes/sync.mjs';
 import { ensureSchema } from './schema.mjs';
 import {
@@ -174,6 +175,9 @@ export function createApp({
         if (!detail) return jsonRes({ error: 'Member not found.' }, 404, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
         return jsonRes({ ...detail, serverVersion: SERVER_VERSION }, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
+
+      const updates = await handleUpdateClient({ request, path, db, now });
+      if (updates) return updates;
 
       const syncRes = await handleSyncRoute({ request, url, path, now, ctx });
       if (syncRes) return syncRes;
