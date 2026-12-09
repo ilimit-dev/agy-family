@@ -19,7 +19,7 @@ export function testRelease(bytes, pkg, repository = 'https://github.com/ilimit-
   const now = Date.now();
   const trust = envelope(root, 'trust', {
     schemaVersion: 1, issuedAt: now, expiresAt: now + 3600000, trustEpoch: 1,
-    rootVersion: 1, root: root.pub, keyVersion: 1, key: online.pub,
+    rootVersion: 1, root: root.pub, keyVersion: 1, key: online.pub, retiredKeys: [],
   });
   const provenance = envelope(builder, 'build', {
     schemaVersion: 1, repository, packageName: pkg.name, version: pkg.version,

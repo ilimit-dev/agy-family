@@ -3,8 +3,8 @@
   "artifact": "Zml4ZWQgcmVsZWFzZSB2MQ==",
   "pins": {
     "rootVersion": 1,
-    "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
-    "builder": "MCowBQYDK2VwAyEAq2rrU/cmJdzUJOLpBVluwgRRUsO+HSWUx3veKCGWGks="
+    "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
+    "builder": "MCowBQYDK2VwAyEA0W+zah83gnpps32lruWlPl0BCa67FQMT9gvU6PVZTgg="
   },
   "trust": {
     "body": {
@@ -13,11 +13,12 @@
       "issuedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "rootVersion": 1,
-      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
       "keyVersion": 7,
-      "key": "MCowBQYDK2VwAyEAW9l0PnqXCvEgNlljwm96ofBh+odDFwtZlUlMeZrgLzE="
+      "key": "MCowBQYDK2VwAyEA2+q9JZEklrFpK4tnynv029duneNkedfUa5ixpaZJwtg=",
+      "retiredKeys": []
     },
-    "signature": "6V/I3OcTMW2lNsB4+4yv/Hndv2hb5N/28wmg6wmE2wVmdwASQs4GEmY7PDi2j5jBJ8WDbxX2Hkx/zs+DP400Bw=="
+    "signature": "Db2wjrTsS6dUhaNdXEmVtALKezFhboptpE7ju/ZV2aJwrzKxkMp0IvwjUMg/+34lGwGl0oZcRRN1euOQt5ZdAg=="
   },
   "manifest": {
     "body": {
@@ -31,10 +32,10 @@
       "publishedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "sequence": 2,
-      "keyId": "sha256:290bea68d2bdeda6903a850b2107feb4675b7bc88ec96a7ff7d1e628a62f1ff8",
+      "keyId": "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61",
       "trustEpoch": 13
     },
-    "signature": "lcmoN+XMmzsuak+cmmUkxhCueKQ1hx45yAkZKxwE6ZkElXdPoX/YuHt2QMAdR3zw6i1BvO+4hFKOcBW91xphBw=="
+    "signature": "gzQa/fGzZPjWgP2bD1HSkS/pSBers/g8DbhHkkWSqM7rV0bCpwe9Opj+19VEvqBgczmyByY/aiK0nwQUyHXLDg=="
   },
   "provenance": {
     "body": {
@@ -45,15 +46,15 @@
       "engines": ">=22.13.0",
       "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f"
     },
-    "signature": "noUmMTZiOB71DtS7u6BNLTYuTcN9bmGHMjOvl6g9oyj29qs2p16DEfvpYfWOwYYsXNbQMIi8Yzl9a7zh0+S+CA=="
+    "signature": "qjKr1CvtcMR1YOjCr7rD/Q0EJvUyGBtbAgEybeu5y4/NhYLTsGOwJtuyIkMy/gL4RsAKspR0CHwLgXbQMULwAw=="
   },
   "event": {
     "type": "client.update",
     "targetVersion": "1.2.3",
-    "releaseDigest": "sha256:534eae1094f21fd53a947878974a481e5c1d061f4527f37ec95620f2d5673348",
+    "releaseDigest": "sha256:92d9f153845cc66ad6feb51fb6aaa9c59331238732643986e25c05db6de65fe4",
     "trustEpoch": 13
   },
-  "invalidSignature": "026pmWyJRdJtKPjMJALL3X7XhP+X9vVmyavDR4uTolYvQEN3R69vZ2HjUwa986jxS1v2QjzPaDn4TZulklPBBA==",
+  "invalidSignature": "smfUChtP7SgZOzW8svCLjRoACUVkPLws27E8MySdNOWuHi66Is5HRIEeW1zrwYo4QTmni/DqT5ULbWnHFgbQCA==",
   "paused": {
     "body": {
       "schemaVersion": 1,
@@ -61,11 +62,14 @@
       "issuedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "rootVersion": 1,
-      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
       "keyVersion": 8,
-      "key": null
+      "key": null,
+      "retiredKeys": [
+        "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61"
+      ]
     },
-    "signature": "mwG+QtMW4fyv+5z5Dp9RBCT1zCzrdrY58WaMM/jAsSI3FDK9Y0QJRfizwHYTI5KR8JggoNR6Kq7qrb5n9tTcBg=="
+    "signature": "Vji4keaJix1kSsYqEbpBeaaM4201XKo3Lvqx9wcx5ffBV1UAzny7JR7Fn3s1iixuc64wkIM7te3eIedYiAY+CA=="
   },
   "invalidEmptyKey": {
     "body": {
@@ -74,10 +78,13 @@
       "issuedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "rootVersion": 1,
-      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+      "root": "MCowBQYDK2VwAyEA1qKrx3wPPNHKiL5G2laLR7q1lLD0Q3/djzVbHrT4u7M=",
       "keyVersion": 8,
-      "key": ""
+      "key": "",
+      "retiredKeys": [
+        "sha256:d2e4543e948ea9cd5fc74d756a58016cc4b8f7127008f1333fefadaf82ba1f61"
+      ]
     },
-    "signature": "tVK3Qae45zJ/8hN22iRkxcYDFSy9FxrSxF/7Oj+f0jd23flpTcU4a0TqKP7ztOk8R+kOtVoSM39LYPZ7kUAeAg=="
+    "signature": "0W1EM0K3hvpR7/lXCsDjyGlPGU62QhnwcyLezCj8eQZ9MqvY2ehNTAcmZdjEXz30exGwD0MCq1OyTa5O/voCAg=="
   }
 }

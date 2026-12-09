@@ -10,8 +10,10 @@ import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { generateKeyPairSync } from 'node:crypto';
 import { TestReleaseVerifier, canonical, digest, downloadTestRelease, MAX_ARTIFACT_BYTES } from '../packages/cli/src/trusted-release.mjs';
+import { reserveTestRelease } from '../scripts/reserve-test-release.mjs';
 import { authority, envelope, testRelease } from './fixtures/test-release.mjs';
 
+const retiredId = key => digest(Buffer.from(key, 'base64'));
 const pkg = {name: 'agy-family', version: '1.2.3-rc.1+build', engines: {node: '>=22.13.0'}};
 function context(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-release-'));
@@ -61,7 +63,7 @@ test('download, manifest, builder and event each constrain release acceptance', 
 
 test('persist rotation and emergency revocation independently of artifact verification', t => {
   const f = context(t), nextRoot = authority(), nextKey = authority();
-  const body = {...f.trust.body, root:nextRoot.pub, rootVersion:2, key:nextKey.pub, keyVersion:2, trustEpoch:2};
+  const body = {...f.trust.body, root:nextRoot.pub, rootVersion:2, key:nextKey.pub, retiredKeys:[retiredId(f.online.pub)], keyVersion:2, trustEpoch:2};
   const rotated = envelope(nextRoot,'trust',body);
   assert.throws(() => f.v.refresh({...rotated, previousSignature:nextRoot.sign('trust',body)}), /trust signature/);
   f.v.refresh({...rotated, previousSignature:f.root.sign('trust',body)});
@@ -80,10 +82,11 @@ test('persist rotation and emergency revocation independently of artifact verifi
   assert.throws(() => refresh({trustEpoch:3,keyVersion:3,key:f.online.pub}), /generation/);
   const rolledRoot = {...body, trustEpoch:3, rootVersion:3, root:f.root.pub};
   assert.throws(() => reopened.refresh({...envelope(f.root,'trust',rolledRoot),previousSignature:nextRoot.sign('trust',rolledRoot)}), /retired/);
-  refresh({trustEpoch:3,keyVersion:3,key:null});
+  const retiredKeys = [...body.retiredKeys, retiredId(nextKey.pub)].sort();
+  refresh({trustEpoch:3,keyVersion:3,key:null,retiredKeys});
   assert.throws(() => f.v.verifyRelease(valid), /revoked/);
   assert.throws(() => refresh({trustEpoch:4,keyVersion:4}), /retired/);
-  refresh({trustEpoch:4,keyVersion:4,key:authority().pub});
+  refresh({trustEpoch:4,keyVersion:4,key:authority().pub,retiredKeys});
 });
 
 test('offline trust expires even when the downloaded manifest is still valid', t => {
@@ -104,9 +107,10 @@ test('offline root recovers exhausted sequence only by advancing the signing gen
   const renewal = {...f.trust.body, trustEpoch: 2};
   f.v.refresh(envelope(f.root, 'trust', renewal));
   assert.throws(() => f.v.verifyRelease(manifest(f, {trustEpoch: 2})), /release rollback/);
-  f.v.refresh(envelope(f.root, 'trust', {...renewal, key:null, trustEpoch:3, keyVersion:2}));
+  const retiredKeys = [retiredId(f.online.pub)];
+  f.v.refresh(envelope(f.root, 'trust', {...renewal, retiredKeys, key:null, trustEpoch:3, keyVersion:2}));
   f.online = authority();
-  const recovery = {...renewal, key:f.online.pub, trustEpoch:4, keyVersion:3};
+  const recovery = {...renewal, retiredKeys, key:f.online.pub, trustEpoch:4, keyVersion:3};
   f.v.refresh(envelope(f.root, 'trust', recovery));
   const keyId = digest(Buffer.from(f.online.pub, 'base64'));
   f.v.verifyRelease(manifest(f, {trustEpoch:4, keyId, sequence:2}));
@@ -116,7 +120,7 @@ test('offline root recovers exhausted sequence only by advancing the signing gen
 
 test('paused client accepts a later pause across missed signer generations and a root transition', t => {
   const f = context(t);
-  const paused = {...f.trust.body, key:null, keyVersion:2, trustEpoch:2};
+  const paused = {...f.trust.body, retiredKeys:[retiredId(f.online.pub)], key:null, keyVersion:2, trustEpoch:2};
   f.v.refresh(envelope(f.root,'trust',paused));
   const later = {...paused, keyVersion:4, trustEpoch:4};
   f.v.refresh(envelope(f.root,'trust',later));
@@ -170,7 +174,7 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   t.after(() => verifier.close());
   const now = Date.now();
   const trust = envelope(root, 'trust', {schemaVersion:1, issuedAt:now, expiresAt:now+3600000, trustEpoch:1,
-    root:root.pub, rootVersion:1, key:signer.pin, keyVersion:1});
+    root:root.pub, rootVersion:1, key:signer.pin, retiredKeys:[], keyVersion:1});
   const trustPath = join(dir,'trust.json');
   const priorPath = join(dir,'previous.json');
   const rotations = [];
@@ -246,8 +250,22 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   await publishNpm(retry);
   assert.equal(puts,2);
 
+  // All builds reuse the immutable first archive. Reservation reads the latest channel mark each time.
+  const watermark = await watermarkEndpoint(t);
+  const reserve = (output, retry) => reserveTestRelease(output,watermark.url,'fixture',retry);
+  await reserve(bundle,false);
+  await reserve(retry,true);
+  const late = join(dir,'late'), middle = join(dir,'middle'), newest = join(dir,'newest');
+  build(late,later+300,bundle);
+  await reserve(late,true);
+  build(middle,later+200,bundle);
+  await assert.rejects(reserve(middle,true), /published release watermark rollback/);
+  build(newest,later+301,bundle);
+  await reserve(newest,true);
+  assert.deepEqual(readFileSync(join(newest,'artifact.tgz')),expected);
+
   const thirdRoot = authority();
-  const paused = envelope(thirdRoot,'trust',{...renewal.body,root:thirdRoot.pub,rootVersion:3,key:null,keyVersion:2,trustEpoch:4});
+  const paused = envelope(thirdRoot,'trust',{...renewal.body,root:thirdRoot.pub,rootVersion:3,retiredKeys:[retiredId(signer.pin)],key:null,keyVersion:2,trustEpoch:4});
   paused.previousSignature = nextRoot.sign('trust',paused.body);
   rotations.push(paused);
   publishTrust(paused,true,later);
@@ -257,6 +275,54 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   assert.equal(await client.refreshTestTrust(verifier,base + 'trust.json'),false);
   assert.throws(() => verifier.refresh(renewal), /rollback/);
 
+
+});
+
+test('independent trust publishers retain retired signers across ordinary key changes and pauses', t => {
+  const dir = mkdtempSync(join(tmpdir(),'agy-key-history-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const root = authority(), a = authority(), b = authority();
+  const pins = {root:root.pub,rootVersion:1,builder:authority().pub};
+  const files = ['scripts/publish-test-trust.mjs','packages/cli/src/trusted-release.mjs','packages/core/src/release-version.mjs'];
+  for (const name of files) {
+    mkdirSync(dirname(join(dir,name)),{recursive:true});
+    cpSync(new URL('../' + name,import.meta.url),join(dir,name));
+  }
+  writeFileSync(join(dir,'packages/cli/src/test-release-pins.json'), JSON.stringify(pins));
+  const now = Date.now();
+  const doc = (epoch,key,retiredKeys) => ({rotations:[],current:envelope(root,'trust',{
+    schemaVersion:1,root:root.pub,rootVersion:1,key,retiredKeys,keyVersion:epoch,trustEpoch:epoch,
+    issuedAt:now,expiresAt:now+3600000,
+  })});
+  for (const pauseFirst of [false,true]) {
+    const file = join(dir,'channel-' + pauseFirst);
+    const publish = (channel, prior) => execFileSync(process.execPath,
+      ['scripts/publish-test-trust.mjs',file,...(prior ? [file] : [])],{cwd:dir,stdio:'pipe',
+        env:{PATH:process.env.PATH,AGY_TEST_TRUST_CHANNEL:JSON.stringify(channel)}});
+    const old = new TestReleaseVerifier(':memory:',{bootstrap:pins});
+    const cold = new TestReleaseVerifier(':memory:',{bootstrap:pins});
+    t.after(() => {old.close();cold.close();});
+    const initial = doc(1,a.pub,[]);
+    publish(initial,false);
+    old.refreshChannel(initial);
+    const retired = [retiredId(a.pub)];
+    if (pauseFirst) publish(doc(2,null,retired),true);
+    const valid = doc(3,b.pub,retired);
+    publish(valid,true);
+    old.refreshChannel(valid);
+
+    // With or without a fresh DB, A cannot be active while listed as permanently retired.
+    const both = [...retired,retiredId(b.pub)].sort();
+    const bad = doc(4,a.pub,both);
+    assert.throws(() => publish(bad,true), /retired key/);
+    for (const verifier of [old,cold]) assert.throws(() => verifier.refreshChannel(bad), /retired key/);
+    // A correctly root-signed attempt to erase A is also rejected by the next publisher process.
+    assert.throws(() => publish(doc(4,a.pub,[retiredId(b.pub)]),true), /retired key set rollback/);
+    assert.deepEqual(JSON.parse(readFileSync(file)),valid);
+    const renewed = {rotations:[],current:envelope(root,'trust',{...valid.current.body,trustEpoch:5})};
+    publish(renewed,true);
+    for (const verifier of [old,cold]) assert.equal(verifier.refreshChannel(renewed),true);
+  }
 });
 
 test('download caps declared lengths before reading, and cancels chunked overflow', async t => {
@@ -312,4 +378,54 @@ test('fresh and replacement baselines follow repeated rotations through expired 
     assert.throws(() => verifier.refreshChannel({rotations:[step2],current:renewal}), /rollback/);
     assert.throws(() => verifier.refreshChannel({rotations:[step3,step2],current}), /order/);
   }
+});
+
+async function watermarkEndpoint(t) {
+  // Model the Contents API's conditional create/update. Delay two reads to force a real CAS race.
+  let blob, rendezvous, racing = false;
+  const server = createServer(async (req,res) => {
+    if (req.method === 'GET') {
+      const snapshot = blob;
+      if (racing) {
+        if (rendezvous) rendezvous();
+        else await new Promise(resolve => { rendezvous = resolve; });
+      }
+      res.writeHead(snapshot ? 200 : 404).end(JSON.stringify(snapshot));
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (body.sha !== blob?.sha) return res.writeHead(409).end();
+    blob = {content:body.content, sha:digest(Buffer.from(body.content)).slice(7,47)};
+    res.writeHead(200).end('{}');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + '/release-watermark.json';
+  return {url, race() { racing = true; }};
+}
+
+test('release reservations fence a third clock between earlier retries and a concurrent writer', async t => {
+  const f = context(t);
+  const dir = mkdtempSync(join(tmpdir(), 'agy-watermark-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const endpoint = await watermarkEndpoint(t);
+  async function run(sequence, hasArchive = true, changes = {}) {
+    const release = manifest(f,{sequence,...changes});
+    writeFileSync(join(dir,'release.json'), JSON.stringify({channel:{current:f.trust},manifest:release.manifest}));
+    return reserveTestRelease(dir,endpoint.url,'fixture',hasArchive);
+  }
+  await assert.rejects(run(100), /cannot establish latest/);
+  await run(100,false);
+  await run(300);
+  await assert.rejects(run(200), /watermark rollback/);
+  await run(300); // exact idempotent retry
+  await assert.rejects(run(300,true,{publishedAt:f.release.manifest.body.publishedAt-1}), /conflict/);
+  await run(301);
+  endpoint.race();
+  const results = await Promise.allSettled([run(302),run(303)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length,1);
+  assert.match(results.find(r => r.status === 'rejected').reason.message,/409/);
 });

@@ -18,10 +18,18 @@ function fields(record, names) {
     && required.every(k => Object.hasOwn(record, k)), 'invalid schema');
 }
 
-// Fixed ASCII field names sort by code unit. No floats, arrays or nested signed data.
+// Fixed ASCII field names sort by code unit. The only list is the sorted retired signer IDs.
 export function canonical(record) {
   const keys = Object.keys(record).sort();
-  check(keys.every(k => typeof record[k] === 'string' || positive(record[k]) || (k === 'key' && record[k] === null)), 'invalid scalar');
+  for (const key of keys) {
+    const value = record[key];
+    if (key === 'retiredKeys') {
+      check(Array.isArray(value) && value.every((id, i) => typeof id === 'string'
+        && /^sha256:[0-9a-f]{64}$/.test(id) && (i === 0 || value[i - 1] < id)), 'invalid retired keys');
+    } else {
+      check(typeof value === 'string' || positive(value) || (key === 'key' && value === null), 'invalid scalar');
+    }
+  }
   return Buffer.from(JSON.stringify(Object.fromEntries(keys.map(k => [k, record[k]]))));
 }
 export const digest = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -137,7 +145,7 @@ export class TestReleaseVerifier {
   }
 
   #applyTrust(s, {body: t, signature, previousSignature}, now, historical) {
-    fields(t, 'schemaVersion trustEpoch issuedAt expiresAt rootVersion root keyVersion key');
+    fields(t, 'schemaVersion trustEpoch issuedAt expiresAt rootVersion root keyVersion key retiredKeys');
     check(t.schemaVersion === 1 && [t.trustEpoch,t.rootVersion,t.keyVersion].every(positive), 'invalid trust counters');
     // Historical certificates prove delegation only inside a transaction ending in fresh trust.
     check(t.issuedAt <= now, 'future trust');
@@ -155,6 +163,12 @@ export class TestReleaseVerifier {
     check(![t.root,s.builder].includes(t.key) && t.root !== s.builder, 'invalid signer role');
     if (s.keyVersion && t.key !== s.key) check(t.keyVersion > s.keyVersion, 'key generation');
     if (t.key && t.key === s.key) check(t.keyVersion === s.keyVersion, 'key generation');
+    // Every root-signed snapshot carries all retired signer IDs, including keys this client missed.
+    const retired = new Set(t.retiredKeys);
+    check((s.retiredKeys ?? []).every(id => retired.has(id)), 'retired key set rollback');
+    const keyId = key => digest(Buffer.from(key, 'base64'));
+    if (s.key && s.key !== t.key) check(retired.has(keyId(s.key)), 'missing retired key');
+    for (const key of [t.key, t.root].filter(Boolean)) check(!retired.has(keyId(key)), 'retired key');
     // Root-signed generations fence sequence numbers. Replaying this trust cannot reset twice.
     if (t.keyVersion > s.keyVersion) Object.assign(s, {sequence: 0, releaseDigest: null});
     for (const old of [s.root !== t.root && s.root, s.key !== t.key && s.key]) {

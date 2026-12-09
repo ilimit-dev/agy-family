@@ -52,12 +52,17 @@ const now = Date.now();
 const {trustEpoch, expiresAt} = trust.body;
 const provenance = prior ? prior.provenance : envelope('build', {schemaVersion:1, repository, packageName:pkg.name, version:pkg.version,
   engines:pkg.engines.node, tarballSha256:digest(bytes)}, builder);
-if (prior && prior.channel.current.body.keyVersion === trust.body.keyVersion && now <= prior.manifest.body.sequence) {
+if (prior && prior.channel.current.body.keyVersion === trust.body.keyVersion && now < prior.manifest.body.sequence) {
   throw new Error('release sequence rollback on retry');
 }
 const manifest = envelope('manifest', {...provenance.body, length:bytes.length, publishedAt:now, expiresAt,
   keyId:digest(der(online)), sequence:now, trustEpoch}, online);
 const event = {type:'client.update', targetVersion:pkg.version, releaseDigest:digest(canonical(manifest.body)), trustEpoch};
+
+if (prior && prior.channel.current.body.keyVersion === trust.body.keyVersion
+    && now === prior.manifest.body.sequence && event.releaseDigest !== prior.event.releaseDigest) {
+  throw new Error('release sequence conflict on retry');
+}
 
 writeFileSync(join(output, 'release.json'), JSON.stringify({channel, manifest, provenance}));
 writeFileSync(join(output, 'event.json'), JSON.stringify(event));

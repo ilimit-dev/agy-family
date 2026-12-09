@@ -54,6 +54,7 @@ jobs:
           fi
           bundle="$RUNNER_TEMP/test-release"
           node scripts/build-test-release.mjs "$bundle" "$RUNNER_TEMP/trust.json" "${prior[@]}"
+          node scripts/reserve-test-release.mjs "$bundle" "${prior[@]}"
           if (( ${#prior[@]} )); then
             gh release upload "$TAG" "$bundle"/{release-,event-}*.json
           else
