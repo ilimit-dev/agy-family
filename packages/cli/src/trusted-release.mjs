@@ -1,10 +1,12 @@
 // Protocol v1 has flat signed records. All counters and times are positive safe integers.
 import { createHash, createPublicKey, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { isReleaseVersion } from '../../core/src/release-version.mjs';
 
 const repo = 'https://github.com/ilimit-dev/agy-family';
 const day = 86_400_000;
+export const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
 const positive = n => Number.isSafeInteger(n) && n > 0;
 function check(ok, reason) {
   if (!ok) throw new Error(reason);
@@ -51,6 +53,14 @@ function compatible(version, range) {
 // Production provisioning and OS access controls belong to the machine updater.
 export class TestReleaseVerifier {
   #db;
+
+  // Only the trusted baseline's adjacent pin file can initialize the test channel.
+  static bootstrapTestChannel(path) {
+    const bootstrap = JSON.parse(readFileSync(new URL('./test-release-pins.json', import.meta.url)));
+    fields(bootstrap, 'root builder');
+    return new TestReleaseVerifier(path, {bootstrap});
+  }
+
   constructor(path, {bootstrap} = {}) {
     this.#db = new DatabaseSync(path, {timeout: 5000, readOnly: false});
     try {
@@ -97,7 +107,10 @@ export class TestReleaseVerifier {
       signed('trust', t, signature, t.root);
       if (t.key) publicKey(t.key);
       check(typeof t.key === 'string' && ![t.root,s.builder].includes(t.key) && t.root !== s.builder, 'invalid signer role');
-      if (s.keyVersion) check(t.key === s.key ? t.keyVersion === s.keyVersion : t.keyVersion > s.keyVersion, 'key generation');
+      if (s.keyVersion && t.key !== s.key) check(t.keyVersion > s.keyVersion, 'key generation');
+      if (t.key && t.key === s.key) check(t.keyVersion === s.keyVersion, 'key generation');
+      // Root-signed generations fence sequence numbers. Replaying this trust cannot reset twice.
+      if (t.keyVersion > s.keyVersion) Object.assign(s, {sequence: 0, releaseDigest: null});
       for (const old of [s.root !== t.root && s.root, s.key !== t.key && s.key]) {
         if (old) this.#db.prepare('INSERT INTO retired VALUES (?)').run(old);
       }
@@ -109,6 +122,7 @@ export class TestReleaseVerifier {
   // Supply the exact downloaded bytes; success authorizes only this returned copy.
   verifyRelease({event, manifest, provenance, artifact}) {
     check(artifact instanceof Uint8Array, 'expected artifact bytes');
+    check(artifact.byteLength <= MAX_ARTIFACT_BYTES, 'artifact too large');
     const bytes = Buffer.from(artifact);
     return this.#update((s, now) => {
       fresh(s.issuedAt, s.expiresAt, now, day);
@@ -116,6 +130,7 @@ export class TestReleaseVerifier {
       const m = manifest.body;
       fields(m, 'schemaVersion packageName version tarballSha256 length engines publishedAt expiresAt sequence keyId trustEpoch repository');
       check(m.schemaVersion === 1 && isReleaseVersion(m.version) && positive(m.sequence) && positive(m.length), 'invalid manifest');
+      check(m.length <= MAX_ARTIFACT_BYTES, 'artifact too large');
       check(m.keyId === digest(Buffer.from(s.key, 'base64')), 'unknown signing key');
       signed('manifest', m, manifest.signature, s.key);
       fresh(m.publishedAt, m.expiresAt, now, 7 * day);
@@ -136,4 +151,33 @@ export class TestReleaseVerifier {
       return bytes;
     });
   }
+}
+
+// Limit both declared and decoded bytes. Breaking stream iteration cancels the response.
+async function download(url, limit) {
+  const response = await fetch(url);
+  const length = response.headers.get('content-length');
+  if (!response.ok || (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))) {
+    await response.body?.cancel();
+    throw new Error('download refused: status or size limit');
+  }
+  const bytes = Buffer.allocUnsafe(limit);
+  let total = 0;
+  for await (const chunk of response.body) {
+    check(chunk.length <= limit - total, 'download size limit exceeded');
+    bytes.set(chunk, total);
+    total += chunk.length;
+  }
+  return bytes.subarray(0, total);
+}
+
+// base is a trusted catalog location, independent of the control event.
+export async function downloadTestRelease(verifier, base, event) {
+  const metadata = JSON.parse(await download(new URL('release.json', base), 64 * 1024));
+  const {trust, manifest, provenance} = metadata;
+  verifier.refresh(trust);
+  const length = manifest.body.length;
+  check(positive(length) && length <= MAX_ARTIFACT_BYTES, 'artifact too large or invalid length');
+  const artifact = await download(new URL('artifact.tgz', base), length);
+  return verifier.verifyRelease({event, manifest, provenance, artifact});
 }

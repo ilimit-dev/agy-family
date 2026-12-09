@@ -1,0 +1,56 @@
+{
+  "now": 1760000000000,
+  "artifact": "Zml4ZWQgcmVsZWFzZSB2MQ==",
+  "pins": {
+    "root": "MCowBQYDK2VwAyEAS/g4bBi6fmO8rqyJsBbx1r6XfmVlLA1RW/7/Bb633Io=",
+    "builder": "MCowBQYDK2VwAyEAVtuky2MUeY0s9Opm72YLqggA8KIXgQPOK952+4a3DjA="
+  },
+  "trust": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 13,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEAS/g4bBi6fmO8rqyJsBbx1r6XfmVlLA1RW/7/Bb633Io=",
+      "keyVersion": 7,
+      "key": "MCowBQYDK2VwAyEAh8DeUXhD+uGdLZDijFcOZRf72RKkcYm2TOOAB3de9LE="
+    },
+    "signature": "safqI+PwrZrN+RmwrbBJ4Mr42pWXNpfCrJh2MfaWL9xsoA8PfiThIcJprsy/Ps3ZtwKd4LfQFfTViXzKIAtIAw=="
+  },
+  "manifest": {
+    "body": {
+      "schemaVersion": 1,
+      "repository": "https://github.com/ilimit-dev/agy-family",
+      "packageName": "agy-family",
+      "version": "1.2.3",
+      "engines": ">=22.13.0",
+      "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f",
+      "length": 16,
+      "publishedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "sequence": 2,
+      "keyId": "sha256:a262782ba53849a17a5ffa95ed2215ac5cc9eb9f8cc792f0d58e3a201711d874",
+      "trustEpoch": 13
+    },
+    "signature": "oPc6D+RW5PKi6oG4++pI9AB8uHEHsB515LsWS0ZcMIVG3QI4QDpy7XErtCNk5YZ8V3G/v3UGoslNIAI0hNv3AQ=="
+  },
+  "provenance": {
+    "body": {
+      "schemaVersion": 1,
+      "repository": "https://github.com/ilimit-dev/agy-family",
+      "packageName": "agy-family",
+      "version": "1.2.3",
+      "engines": ">=22.13.0",
+      "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f"
+    },
+    "signature": "O+pkCq53jV/tqGYuVelaxnd8vFQ5HCY9nfMuN2BycCMm528IsMDxUvW4A8+XH17Bnhdi+eXL7oma9jWE2KFhBQ=="
+  },
+  "event": {
+    "type": "client.update",
+    "targetVersion": "1.2.3",
+    "releaseDigest": "sha256:23738682e377cdeae9009fa9e0843dbb18e266fc4f6c2f0b4924a9f65ccf68fe",
+    "trustEpoch": 13
+  },
+  "invalidSignature": "5rwijVGR7LQpgxIR8MdFB/wkNl1Z2wTJ+ayyrqDY4EvdEi8wagCOn/adujL3bpKm6+0u97gwlTFmzYdK8jvQBw=="
+}

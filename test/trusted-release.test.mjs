@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { fileURLToPath } from 'node:url';
-import { TestReleaseVerifier, canonical, digest } from '../packages/cli/src/trusted-release.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { generateKeyPairSync } from 'node:crypto';
+import { TestReleaseVerifier, canonical, digest, downloadTestRelease, MAX_ARTIFACT_BYTES } from '../packages/cli/src/trusted-release.mjs';
 import { authority, envelope, testRelease } from './fixtures/test-release.mjs';
 
 const pkg = {name: 'agy-family', version: '1.2.3-rc.1+build', engines: {node: '>=22.13.0'}};
@@ -94,34 +95,116 @@ test('offline trust expires even when the downloaded manifest is still valid', t
   assert.throws(() => f.v.refresh(envelope(f.root,'trust',future)), /future/);
 });
 
-test('mock registry round-trip verifies the actual npm pack artifact', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-pack-'));
-  t.after(() => rmSync(dir,{recursive:true, force:true}));
+test('offline root recovers exhausted sequence only by advancing the signing generation', t => {
+  const f = context(t);
+  f.v.verifyRelease(manifest(f, {sequence: Number.MAX_SAFE_INTEGER}));
+  f.v.refresh(f.trust);
+  assert.throws(() => f.v.verifyRelease(f.release), /release rollback/);
+  const renewal = {...f.trust.body, trustEpoch: 2};
+  f.v.refresh(envelope(f.root, 'trust', renewal));
+  assert.throws(() => f.v.verifyRelease(manifest(f, {trustEpoch: 2})), /release rollback/);
+  f.v.refresh(envelope(f.root, 'trust', {...renewal, key:'', trustEpoch:3, keyVersion:2}));
+  f.online = authority();
+  const recovery = {...renewal, key:f.online.pub, trustEpoch:4, keyVersion:3};
+  f.v.refresh(envelope(f.root, 'trust', recovery));
+  const keyId = digest(Buffer.from(f.online.pub, 'base64'));
+  f.v.verifyRelease(manifest(f, {trustEpoch:4, keyId, sequence:2}));
+  f.v.refresh(envelope(f.root, 'trust', recovery));
+  assert.throws(() => f.v.verifyRelease(manifest(f, {trustEpoch:4, keyId, sequence:1})), /rollback/);
+});
+
+test('paused client accepts a later pause across missed signer generations and a root transition', t => {
+  const f = context(t);
+  const paused = {...f.trust.body, key:'', keyVersion:2, trustEpoch:2};
+  f.v.refresh(envelope(f.root,'trust',paused));
+  const later = {...paused, keyVersion:4, trustEpoch:4};
+  f.v.refresh(envelope(f.root,'trust',later));
+  const nextRoot = authority();
+  const rotated = {...later, keyVersion:6, trustEpoch:6, root:nextRoot.pub, rootVersion:2};
+  f.v.refresh({...envelope(nextRoot,'trust',rotated), previousSignature:f.root.sign('trust', rotated)});
+  assert.throws(() => f.v.verifyRelease(f.release), /revoked/);
+  assert.throws(() => f.v.refresh(envelope(f.root,'trust',later)), /rollback/);
+});
+
+test('fixed Python cryptography Ed25519 vectors verify only under their original domain', t => {
+  const f = JSON.parse(readFileSync(new URL('./fixtures/release-vector.json', import.meta.url)));
+  t.mock.method(Date, 'now', () => f.now);
+  const v = new TestReleaseVerifier(':memory:', {bootstrap:f.pins});
+  t.after(() => v.close());
+  v.refresh(f.trust);
+  const artifact = Buffer.from(f.artifact,'base64');
+  assert.deepEqual(v.verifyRelease({...f, artifact}), artifact);
+  assert.throws(() => v.verifyRelease({...f, artifact, manifest:{...f.manifest, signature:f.invalidSignature}}), /manifest signature/);
+});
+
+test('real release publisher hands off the exact tarball to a separately pinned client', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-publish-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const project = join(dir, 'project'), baseline = join(dir, 'baseline'), bundle = join(dir, 'bundle');
   const cwd = fileURLToPath(new URL('../', import.meta.url));
-  const [pack] = JSON.parse(execFileSync('npm',['pack','--ignore-scripts','--json','--pack-destination',dir], {cwd}));
-  const file = join(dir, pack.filename);
-  // The mock builder attests the packed metadata, not the registry's description.
-  const packedPkg = JSON.parse(execFileSync('tar',['-xOzf',file,'package/package.json']));
-  const f = testRelease(readFileSync(file), packedPkg);
-  const routes = new Map([['/trust',f.trust],['/manifest',f.release.manifest],['/provenance',f.release.provenance]]);
+  function copy(source, target) {
+    mkdirSync(dirname(target), {recursive:true});
+    cpSync(source, target, {recursive:true});
+  }
+  // Stage the actual pack inputs in isolation so tests never modify the active checkout.
+  const files = JSON.parse(readFileSync(join(cwd,'package.json'))).files;
+  for (const file of [...files,'package.json','scripts/build-test-release.mjs','scripts/verify-test-bundle.mjs']) copy(join(cwd,file), join(project,file));
+  const root = authority();
+  const makeKey = () => {
+    const {publicKey, privateKey} = generateKeyPairSync('ed25519');
+    return {pin:publicKey.export({type:'spki',format:'der'}).toString('base64'),
+      secret:privateKey.export({type:'pkcs8',format:'der'}).toString('base64')};
+  };
+  const builder = makeKey(), signer = makeKey();
+  const pinsFile = 'packages/cli/src/test-release-pins.json';
+  writeFileSync(join(project,pinsFile), JSON.stringify({root:root.pub, builder:builder.pin}));
+  // Provision the client's trusted baseline BEFORE publishing. No verifier inputs come from its serving directory.
+  const verifierFile = 'packages/cli/src/trusted-release.mjs';
+  for (const file of [pinsFile, verifierFile,'packages/core/src/release-version.mjs']) copy(join(project,file), join(baseline,file));
+  const client = await import(pathToFileURL(join(baseline,verifierFile)));
+  const verifier = client.TestReleaseVerifier.bootstrapTestChannel(join(dir,'state.sqlite'));
+  t.after(() => verifier.close());
+  const now = Date.now();
+  const trust = envelope(root, 'trust', {schemaVersion:1, issuedAt:now, expiresAt:now+3600000, trustEpoch:1,
+    root:root.pub, rootVersion:1, key:signer.pin, keyVersion:1});
+  execFileSync(process.execPath,['scripts/build-test-release.mjs', bundle], {cwd:project, env:{...process.env,
+    GITHUB_REPOSITORY:'ilimit-dev/agy-family', AGY_TEST_TRUST:JSON.stringify(trust),
+    AGY_TEST_SIGNER_PKCS8:signer.secret, AGY_TEST_BUILDER_PKCS8:builder.secret}});
+  const expected = readFileSync(join(bundle,'artifact.tgz'));
+  const event = JSON.parse(readFileSync(join(bundle,'event.json')));
   const server = createServer((req,res) => {
-    if (req.url === '/artifact') return res.end(f.release.artifact);
-    if (routes.has(req.url)) return res.end(JSON.stringify(routes.get(req.url)));
+    if (['/release.json','/artifact.tgz'].includes(req.url)) return res.end(readFileSync(join(bundle,req.url)));
     res.writeHead(404).end();
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const get = async path => {
-    const res = await fetch('http://127.0.0.1:' + server.address().port + path, {redirect:'error'});
-    assert.equal(res.status,200);
-    return res;
-  };
-  const v = new TestReleaseVerifier(join(dir,'state.sqlite'),{bootstrap:f.bootstrap});
-  t.after(() => v.close());
-  v.refresh(await (await get('/trust')).json());
-  const artifact = Buffer.from(await (await get('/artifact')).arrayBuffer());
-  const verified = v.verifyRelease({event:f.release.event, artifact,
-    manifest:await (await get('/manifest')).json(), provenance:await (await get('/provenance')).json()});
-  assert.deepEqual(verified, readFileSync(file));
+  assert.deepEqual(await client.downloadTestRelease(verifier, 'http://127.0.0.1:' + server.address().port, event), expected);
+});
+
+test('download caps declared lengths before reading, and cancels chunked overflow', async t => {
+  const f = context(t);
+  let length = MAX_ARTIFACT_BYTES + 1, requests = 0, cancelled = false;
+  let header;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.pathname === '/release.json') return Response.json({trust:f.trust, provenance:f.release.provenance,
+      manifest:manifest(f,{length}).manifest});
+    requests++;
+    const body = new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(8)); },
+      cancel() { cancelled = true; },
+    });
+    return new Response(body, {headers:header});
+  });
+  const run = () => downloadTestRelease(f.v, 'https://registry.test/', f.release.event);
+  await assert.rejects(run(), /artifact too large/);
+  assert.equal(requests,0);
+  length = 12;
+  header = {'Content-Length': '13'};
+  await assert.rejects(run(), /size limit/);
+  assert.equal(cancelled,true);
+  cancelled = false;
+  header = {};
+  await assert.rejects(run(), /size limit/);
+  assert.equal(cancelled,true);
 });

@@ -1,0 +1,52 @@
+import { verifyTestBundle } from './verify-test-bundle.mjs';
+
+// Build one test-channel handoff. The workflow and local end-to-end test invoke this entry point.
+import { execFileSync } from 'node:child_process';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { canonical, digest, MAX_ARTIFACT_BYTES } from '../packages/cli/src/trusted-release.mjs';
+
+const output = process.argv[2];
+const repository = 'https://github.com/ilimit-dev/agy-family';
+if (process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY !== 'ilimit-dev/agy-family') {
+  throw new Error('unexpected release repository');
+}
+const der = key => createPublicKey(key).export({format:'der', type:'spki'});
+function signingKey(value, pin) {
+  const key = createPrivateKey({key: Buffer.from(value, 'base64'), format:'der', type:'pkcs8'});
+  if (key.asymmetricKeyType !== 'ed25519' || der(key).toString('base64') !== pin) throw new Error('test signing pin mismatch');
+  return key;
+}
+function envelope(kind, body, key) {
+  const data = Buffer.concat([Buffer.from('agy-family/v1/' + kind + '\n'), canonical(body)]);
+  return {body, signature: sign(null, data, key).toString('base64')};
+}
+
+// Provision these public pins independently in a clean checkout before packing.
+const pins = JSON.parse(readFileSync('packages/cli/src/test-release-pins.json'));
+const trust = JSON.parse(process.env.AGY_TEST_TRUST);
+const online = signingKey(process.env.AGY_TEST_SIGNER_PKCS8, trust.body.key);
+const builder = signingKey(process.env.AGY_TEST_BUILDER_PKCS8, pins.builder);
+delete process.env.AGY_TEST_SIGNER_PKCS8;
+delete process.env.AGY_TEST_BUILDER_PKCS8;
+
+// npm runs once; all later publication steps consume artifact.tgz.
+mkdirSync(output);
+const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', output]));
+const file = join(output, 'artifact.tgz');
+renameSync(join(output, pack.filename), file);
+if (statSync(file).size > MAX_ARTIFACT_BYTES) throw new Error('artifact too large');
+const pkg = JSON.parse(execFileSync('tar', ['-xOzf', file, 'package/package.json']));
+const bytes = readFileSync(file);
+const now = Date.now();
+const {trustEpoch, expiresAt} = trust.body;
+const provenance = envelope('build', {schemaVersion:1, repository, packageName:pkg.name, version:pkg.version,
+  engines:pkg.engines.node, tarballSha256:digest(bytes)}, builder);
+const manifest = envelope('manifest', {...provenance.body, length:bytes.length, publishedAt:now, expiresAt,
+  keyId:digest(der(online)), sequence:now, trustEpoch}, online);
+const event = {type:'client.update', targetVersion:pkg.version, releaseDigest:digest(canonical(manifest.body)), trustEpoch};
+
+writeFileSync(join(output, 'release.json'), JSON.stringify({trust, manifest, provenance}));
+writeFileSync(join(output, 'event.json'), JSON.stringify(event));
+verifyTestBundle(output);

@@ -16,18 +16,25 @@ PR2 提供安装前验证库。运行 `node --test test/trusted-release.test.mjs
 
 仅接受包 agy-family 和本 fork 的规范仓库地址 https://github.com/ilimit-dev/agy-family 。version 使用与控制面共享的精确 SemVer（含预发布和构建标签，最长 128 字符）。engines 在 v1 限定为单个 `>=X.Y.Z`，按三个无前导零的整数与当前稳定 Node 版本比较。未知格式拒绝安装。
 
-**事件绑定。** PR1 poll 项的 type 必须为 client.update。targetVersion 必须逐字符匹配 version。releaseDigest 等于规范 manifest **正文**的 SHA-256。事件、清单与本机已验证 trust 的 trustEpoch 必须相同。更新 trust 后须重新签署清单、递增 sequence、重新发布相应活动。sequence 是整个测试发行通道的全局递增序号，跨密钥保留；仅同序号同摘要可幂等重试。
+**事件绑定。** PR1 poll 项的 type 必须为 client.update。targetVersion 必须逐字符匹配 version。releaseDigest 等于规范 manifest **正文**的 SHA-256。事件、清单与本机已验证 trust 的 trustEpoch 必须相同。更新 trust 后须重新签署清单并发布相应活动。同一在线密钥代次内 sequence 必须递增，仅同序号同摘要可幂等重试。根签署更高 keyVersion，轮换或撤销在线密钥时原子清空发行水位，新代次最低序号为 1。只续期、只换根或重放同一 trust 均保留水位。
 
 ## 引导、轮换与应急撤销
 
-1. 在受保护的状态目录显式创建 `new TestReleaseVerifier(path, {bootstrap: {root,builder}})`。两个公钥通过可信测试夹具带入。初始根代次为 1。之后仅以 path 重开；重复初始化、数据库损坏或缺失时停止。每个测试运行新建隔离目录和三对内存密钥，结束后销毁。私钥不写文件、不输出、不传给 registry。生产入口没有测试引导开关。
+1. 通过独立可信渠道安装测试基线。在受保护目录调用 `TestReleaseVerifier.bootstrapTestChannel(path)` 一次，验证器从自身模块旁的 `test-release-pins.json` 加载预置的 root、builder 两个 SPKI 公钥。此文件由可信基线打包步骤写入；禁止从待验证成品解包、从事件或 registry 导入信任锚。初始根代次为 1。后续仅以 `new TestReleaseVerifier(path)` 重开。重复初始化、缺少预置公钥或状态库损坏时停止。显式传入公钥的构造形式仅用于隔离的协议测试。
 2. 每次安装前从预配置源取得最新 trust，先调用 refresh，再调用 verifyRelease。时间均为 Unix 毫秒，以可信机器时钟判断 `issuedAt/publishedAt <= now < expiresAt`。测试上限为 trust 24 小时、manifest 7 天。调短签发时限可缩短遭遇阻断时的撤销延迟；设备首次获知撤销前可能仍接受有效的旧文档。
-3. 同根更新由当前根签署，增加 trustEpoch。相同 epoch 只允许相同正文。换发行公钥时增加 keyVersion；同一公钥续期保持 keyVersion。正常切根时新根代次必须为当前值加一，由新旧根共同签署同一份新 trust，再对外发布。离线跨越多次切根的设备依次验证仍在有效期内的过渡文档。不能建立连续路径时转人工救援。
+3. 同根更新由当前根签署，增加 trustEpoch。相同 epoch 只允许相同正文。换发行公钥时增加 keyVersion；同一有效公钥续期保持 keyVersion。已暂停设备可以接受更高 epoch、同一或更高 keyVersion 的新暂停文档，即使中途错过恢复、再次撤销，或同时发生合法的双签切根。正常切根时新根代次必须为当前值加一，由新旧根共同签署同一份新 trust，再对外发布。离线跨越多次切根的设备依次验证仍在有效期内的过渡文档。不能建立连续路径时转人工救援。
 4. 在线私钥疑似泄露时停发，独立离线根发布更高 epoch、增加 keyVersion 并清空 key。刷新 trust 即单独提交撤销；后续下载失败或清单非法也不会恢复旧 key。确认构建来源后，用更高 epoch/keyVersion 发布新的在线公钥，再发行新清单和新事件。已见过并退役的根或在线公钥永久拒绝重新启用。
-5. SQLite 写事务串行更新最高 trustEpoch、rootVersion、keyVersion、根/在线公钥、退役记录及全局 sequence/摘要。进程重启保留水位。验证失败回滚本次事务。离线机器可继续运行已有健康版本；无法刷新时暂停新安装，缓存文档到期后库本身也会拒绝验证。时钟异常、根失陷、状态库回滚/丢失或历史切根文档过期时，通过独立 OS/MDM 渠道核验并重新引导。保留故障状态供核查，禁止自动清库重置水位。
+5. SQLite 写事务串行更新最高 trustEpoch、rootVersion、keyVersion、根/在线公钥、退役记录及当前签名代次的 sequence/摘要。进程重启保留水位。验证失败回滚本次事务。离线机器可继续运行已有健康版本；无法刷新时暂停新安装，缓存文档到期后库本身也会拒绝验证。时钟异常、根失陷、状态库回滚/丢失或历史切根文档过期时，通过独立 OS/MDM 渠道核验并重新引导。保留故障状态供核查，禁止自动清库重置水位。
+
+## 测试发行交付和下载限制
+
+1. 在测试通道首次配置时，通过独立可信渠道把根和 builder 公钥 JSON `{"root":"…","builder":"…"}` 放入 fork Actions 变量 `AGY_TEST_PINS`。离线根为在线测试公钥签发上表中的 trust 信封，配置为 `AGY_TEST_TRUST`；到期前续签。在线 signer、builder 的 Ed25519 PKCS#8 DER 分别以 Base64 放入受保护的测试发布 secrets `AGY_TEST_SIGNER_PKCS8`、`AGY_TEST_BUILDER_PKCS8`。根私钥留在离线端。只在可信受限分支/tag 启动发布，配置缺失、密钥不匹配或 trust 过期均停止。
+2. 发布任务将公钥钉入客户端源码旁，在项目根运行 `node scripts/build-test-release.mjs <新目录>`。命令仅打包一次，读取归档内 package.json，输出 `artifact.tgz`、`release.json`（trust、manifest、provenance）及控制面发布用的 `event.json`。发行清单的 sequence 使用签名时间戳；同代次发布须串行且时钟递增。签名器签署后在预置的测试锚下验证这三个文件对应的数据。GitHub Release 上传同一目录的三个文件，npm 发布直接使用同一 artifact.tgz。
+3. 客户端从控制面领取事件，以可信预配置目录（以 / 结尾）调用 `downloadTestRelease(verifier, base, event)`。元数据下载最多 64 KiB。tarball 的清单长度必须为 1 到 16 MiB；超过上限时不发起成品请求。客户端检查 HTTP Content-Length，并逐块累计解码后的字节，即使响应省略长度或使用压缩，超过清单长度也会取消流。验签时再次核对实际字节数和摘要。
+4. 使用 `node --test test/trusted-release.test.mjs` 可复现交付。它在打包前配置独立客户端，运行与发布工作流相同的打包命令，用回环 HTTP 发布其原始文件，再由预配置客户端验签。固定向量 `test/fixtures/release-vector.json` 由 Python cryptography 的 Ed25519 与标准库独立生成，覆盖三个角色及错误签名域；文件只含公开材料。
 
 ## 威胁边界与生产决策
 
-签名防止控制面、registry 或传输层单独替换成品。独立 builder 签名绑定包、版本、来源和压缩字节。演练的来源标识是本地模拟声明，三个角色在同一测试进程中生成；它只验证协议，不提供真实构建机隔离或 npm/Sigstore 身份证明。控制面冻结、阻断刷新和延迟到期内的更新仍然可能。SQLite 依赖受保护的本地目录、可信时钟和可信验证进程，无法独立发现整个数据库快照被恢复或特权宿主被攻陷。
+签名防止控制面、registry 或传输层单独替换成品。独立 builder 签名绑定包、版本、来源和压缩字节。本地演练使用隔离的模拟来源，Actions 发布时检查 fork 仓库身份。测试 builder 与在线 signer 同属同一发布任务，尚未实现独立构建机隔离或 npm/Sigstore 证明校验。控制面冻结、阻断刷新和延迟到期内的更新仍然可能。SQLite 依赖受保护的本地目录、可信时钟和可信验证进程，无法独立发现整个数据库快照被恢复或特权宿主被攻陷。
 
 **上线前待 owner 决定**：生产离线根的保管与阈值，在线 KMS/HSM 与访问策略，备份保管和恢复演练，撤销责任人与响应时限，生产发行仓库和独立构建身份证明（含 builder 根轮换），生产新鲜度和离线转人工期限。当前测试策略和公钥不可作为生产信任锚。OS 救援、安装与版本切换由平台切片实现。
