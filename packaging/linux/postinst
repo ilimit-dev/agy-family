@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+[ "$1" = configure ] || exit 0
+# Root-owned installation identity survives remove/reinstall and missing service state.
+owner=/etc/agy-family/.managed-uid
+if [ -f "$owner" ]; then
+  test "$(cat "$owner")" = "$(id -u agy-family)"
+else
+  if getent passwd agy-family >/dev/null || getent group agy-family >/dev/null; then
+    echo 'The agy-family service identity is already in use.' >&2
+    exit 1
+  fi
+  for path in /var/lib/agy-family /usr/lib/agy-family/versions; do
+    if [ -e "$path" ] || [ -L "$path" ]; then echo "Existing unmanaged path: $path" >&2; exit 1; fi
+  done
+  adduser --system --group --no-create-home --home /nonexistent --shell /usr/sbin/nologin agy-family
+  id -u agy-family > "$owner"
+  install -d -o agy-family -g agy-family -m 0755 /var/lib/agy-family
+  install -d -o agy-family -g agy-family -m 0700 /var/lib/agy-family/private
+  install -d -o agy-family -g agy-family -m 0755 /usr/lib/agy-family/versions
+  runuser -u agy-family -- /usr/lib/agy-family/node /usr/lib/agy-family/agent.mjs --initialize
+fi
+systemctl daemon-reload
+systemctl enable agy-family-machine.service
+deb-systemd-invoke restart agy-family-machine.service

@@ -1,0 +1,32 @@
+[Unit]
+Description=agy-family machine updater (test channel)
+After=local-fs.target
+Before=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=agy-family
+Group=agy-family
+Environment=HOME=/nonexistent
+WorkingDirectory=/var/lib/agy-family/private
+UMask=0022
+ExecStart=/usr/bin/flock -n -F /var/lib/agy-family/private/updater.lock /usr/lib/agy-family/node /usr/lib/agy-family/agent.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/agy-family /usr/lib/agy-family/versions
+
+[Install]
+WantedBy=multi-user.target

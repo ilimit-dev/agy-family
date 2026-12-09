@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$(id -u)" = 0 ]; then echo 'Run the managed CLI as a regular user.' >&2; exit 1; fi
+entry=$(/usr/lib/agy-family/node /usr/lib/agy-family/launch.mjs)
+exec /usr/lib/agy-family/node "$entry" "$@"

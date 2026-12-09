@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+case "$1" in
+  remove|upgrade|deconfigure) deb-systemd-invoke stop agy-family-machine.service ;;
+esac
+if [ "$1" = remove ]; then systemctl disable agy-family-machine.service; fi
