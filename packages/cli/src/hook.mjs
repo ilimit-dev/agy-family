@@ -993,7 +993,6 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const scanCachePath = join(dir, 'scan-cache.json');
   const syncedHashesPath = join(dir, 'synced-hashes.json');
   const accountLedgerPath = join(dir, 'account-ledger.json');
-  const lastPayloadPath = join(dir, 'last-payload.json');
   const lastResPath = join(dir, 'last-result.json');
 
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
@@ -1025,7 +1024,6 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   if (nextAccountLedger) {
     writeJsonAtomic(accountLedgerPath, nextAccountLedger, 0o600);
   }
-  writeJsonAtomic(lastPayloadPath, payload, 0o600);
 
   let res;
   try {

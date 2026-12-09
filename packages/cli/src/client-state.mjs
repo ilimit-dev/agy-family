@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
+  bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
   hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, sameBoardUrl,
 } from '../../core/src/index.mjs';
 
@@ -83,7 +83,7 @@ export async function joinFamilyBoard(rawInvite, { home = homedir(), now = Date.
   };
   if (!sameMember || previousBinding !== identity.expectedEmailHash) {
     cancelPendingSync(home);
-    for (const file of ['sync-schedule.json', 'account-ledger.json', 'synced-hashes.json', 'last-payload.json', 'last-result.json', 'last-reminder.json', 'last-version-reminder.json']) {
+    for (const file of ['sync-schedule.json', 'account-ledger.json', 'synced-hashes.json', 'pending-buckets.json', 'last-payload.json', 'last-result.json', 'last-reminder.json', 'last-version-reminder.json']) {
       rmSync(join(dir, file), { force: true });
     }
   }
@@ -123,30 +123,76 @@ export async function refreshSyncBinding(cfg, home, deviceId, fetchFn) {
 export async function maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn) {
   if (!cfg?.url || !cfg?.token) return;
   const hasBinding = Boolean(normalizeSha256Hex(cfg.expectedEmailHash));
-  if (cfg.memberId && (hasBinding || !hasLocalHostedConversationDbs(home))) return;
+  const dir = clientConfigDir(home);
+  const replayPending = existsSync(join(dir, 'pending-buckets.json')) ||
+    readJsonSafe(join(dir, 'last-result.json'))?.blockedByMinVersion;
+  if (!replayPending && cfg.memberId && (hasBinding || !hasLocalHostedConversationDbs(home))) return;
   await refreshSyncBinding(cfg, home, deviceId, fetchFn);
 }
 
 export async function pushClientSync({ cfg, payload, nextSyncedHashes, home, fetchFn, assertCurrent }) {
-  const path = join(clientConfigDir(home), 'synced-hashes.json');
+  const dir = clientConfigDir(home);
+  const path = join(dir, 'synced-hashes.json');
+  const pendingPath = join(dir, 'pending-buckets.json');
+  const binding = normalizeSha256Hex(cfg.expectedEmailHash);
+  const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
+  const saved = readJsonSafe(pendingPath);
+  const payloadPath = join(dir, 'last-payload.json');
+  const pending = new Map();
+  if (!saved) {
+    // Upgrade from a CLI that retained its last payload and individual ACK hashes.
+    const last = readJsonSafe(join(dir, 'last-result.json'));
+    if (last?.blockedByMinVersion && cfg.memberId && (!last.member?.id || last.member.id === cfg.memberId)) {
+      const previous = readJsonSafe(payloadPath);
+      const sameBinding = binding ? previous?.account?.emailHash === binding : previous?.account?.status === 'unbound';
+      if (previous?.deviceId === payload.deviceId && sameBinding && previous.syncedAt >= cfg.joinedAt &&
+          previous.syncedAt <= last.versionBlockedAt && Array.isArray(previous.buckets)) {
+        const ack = readJsonSafe(path) || {};
+        for (const bucket of previous.buckets) {
+          if (ack[bucketKey(bucket)] !== bucketFingerprint(bucket)) pending.set(bucketKey(bucket), bucket);
+        }
+      }
+    }
+  }
+  if (saved?.scope === scope) {
+    for (const bucket of saved.buckets) pending.set(bucketKey(bucket), bucket);
+  }
+  // A current scan supersedes older cumulative totals for the same bucket.
+  for (const bucket of payload.buckets) pending.set(bucketKey(bucket), bucket);
+  const checkpoint = () => {
+    if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);
+    else rmSync(pendingPath, { force: true });
+  };
+  assertCurrent?.();
+  if (pending.size || saved) checkpoint();
+
+  // Only replay previously attributed usage under the same verified binding.
+  const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
+  const deferred = !canReplay && pending.size > payload.buckets.length;
+  const outgoing = { ...payload, buckets: canReplay ? [...pending.values()] : payload.buckets };
+  if (deferred) {
+    delete outgoing.usageThroughAt;
+    outgoing.incompleteSync = true;
+  }
+  writeJsonAtomic(payloadPath, outgoing, 0o600);
   const confirmed = { ...nextSyncedHashes };
-  // Unchanged buckets were already acknowledged. Outgoing buckets remain pending
-  // until the server confirms them, including during a forced full sync.
-  for (const bucket of payload.buckets) delete confirmed[bucketKey(bucket)];
+  for (const key of pending.keys()) delete confirmed[key];
   const result = await pushSyncPayload({
-    url: cfg.url, token: cfg.token, payload, fetchFn, assertCurrent,
+    url: cfg.url, token: cfg.token, payload: outgoing, fetchFn, assertCurrent,
     onBatchAccepted(batch) {
       for (const bucket of batch) {
         const key = bucketKey(bucket);
-        confirmed[key] = nextSyncedHashes[key];
+        confirmed[key] = bucketFingerprint(bucket);
+        pending.delete(key);
       }
       writeJsonAtomic(path, confirmed, 0o600);
+      checkpoint();
     },
   });
   return {
     ...result,
-    usageSyncComplete: Boolean(payload.usageThroughAt && !result.integrityBlocked &&
-      result.acceptedBuckets === payload.buckets.length &&
+    usageSyncComplete: Boolean(outgoing.usageThroughAt && !pending.size && !result.integrityBlocked &&
+      result.acceptedBuckets === outgoing.buckets.length &&
       (result.usageThroughAt === undefined || result.usageThroughAt !== null)),
   };
 }

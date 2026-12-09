@@ -463,7 +463,6 @@ async function uploadUsage({
   if (nextAccountLedger) {
     writePrivateJson(accountLedgerPath(home), nextAccountLedger);
   }
-  writePrivateJson(lastPayloadPath(home), payload);
   let res;
   try {
     res = await pushClientSync({ cfg, payload, nextSyncedHashes, home, assertCurrent: checkSession });
@@ -1396,6 +1395,7 @@ async function main() {
     for (const f of [
       'client.json',
       'synced-hashes.json',
+      'pending-buckets.json',
       'account-ledger.json',
       'last-result.json',
       'last-payload.json',
@@ -1417,6 +1417,7 @@ async function main() {
     for (const f of [
       'client.json',
       'synced-hashes.json',
+      'pending-buckets.json',
       'account-ledger.json',
       'last-result.json',
       'last-payload.json',

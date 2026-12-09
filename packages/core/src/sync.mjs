@@ -346,7 +346,7 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
     // A failed or partially accepted earlier batch cannot be covered by the final one.
     const completeBatch = last && acceptedBuckets === offset && !integrityBlocked;
     const covered = completeBatch && usageThroughAt;
-    const body = { ...common, ...(!completeBatch ? { incompleteSync: true } : {}), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
+    const body = { ...common, incompleteSync: Boolean(common.incompleteSync || !completeBatch), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
     const { acceptedBucketIndexes, integrityBlockedBucketIndexes, ...result } = await postSyncBatch(endpoint, token, body, fetchFn, timeoutMs);
     acceptedBuckets += result.acceptedBuckets;
     integrityBlocked += result.integrityBlocked || 0;

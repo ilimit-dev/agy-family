@@ -201,17 +201,26 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     ) {
       const blockedVersion = safeVersion(incomingClientVer);
       // Keep device state independent of audit retention and six-hour alert deduplication.
-      await db.run(`INSERT INTO device_version_blocks (member_id, device_id, blocked_version, blocked_at)
-        VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
-        blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at, recovered_at=NULL, recovered_version=NULL
-        WHERE excluded.blocked_at >= MAX(blocked_at, COALESCE(recovered_at, 0))
-          AND (recovered_at IS NOT NULL OR blocked_version IS NOT excluded.blocked_version OR blocked_at <= excluded.blocked_at - 21600000)`,
-        [member.id, deviceId, blockedVersion, now]);
-      const recentBlock = await db.get(
+      // At most eight unregistered IDs can occupy observation slots for this member.
+      const write = await db.run(`INSERT INTO device_version_state (member_id, device_id, blocked_version, blocked_at)
+        SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+          SELECT 1 FROM device_version_state WHERE member_id=?1 AND device_id=?2
+        ) OR EXISTS (
+          SELECT 1 FROM member_devices WHERE member_id=?1 AND device_id=?2
+        ) OR (SELECT COUNT(*) FROM device_version_state s WHERE s.member_id=?1 AND NOT EXISTS (
+          SELECT 1 FROM member_devices d WHERE d.member_id=s.member_id AND d.device_id=s.device_id
+        )) < ?5
+        ON CONFLICT(member_id, device_id) DO UPDATE SET
+          blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at,
+          block_revision=block_revision+1, success_at=NULL, success_version=NULL
+        WHERE excluded.blocked_at >= MAX(COALESCE(blocked_at,0), COALESCE(success_at,0))`,
+        [member.id, deviceId, blockedVersion, now, MAX_DEVICES_PER_MEMBER]);
+      const recorded = (write?.meta?.changes ?? write?.changes) > 0;
+      const recentBlock = recorded && await db.get(
         `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.blocked' AND detected_at >= ? LIMIT 1`,
         [member.id, deviceId, now - 6 * 3_600_000],
       );
-      if (!recentBlock) {
+      if (recorded && !recentBlock) {
         const verLbl = incomingClientVer ? `v${incomingClientVer}` : '未知版本';
         await db.run(
           'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -675,17 +684,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     // Detect client version downgrade on the same device & client kind (e.g. rolling back to bypass checks)
-    let blockedAt = null;
+    let observation;
     let versionDowngradeSummary = '';
     if (clientVersion) {
       try {
         const prevDev = await db.get(
-          `SELECT d.client_kind, d.client_version, b.blocked_at FROM (SELECT ? AS member_id, ? AS device_id) k
+          `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
            LEFT JOIN member_devices d USING (member_id, device_id)
-           LEFT JOIN device_version_blocks b ON b.member_id=k.member_id AND b.device_id=k.device_id AND b.recovered_at IS NULL`,
+           LEFT JOIN device_version_state b USING (member_id, device_id)`,
           [member.id, deviceId],
         );
-        blockedAt = prevDev?.blocked_at;
+        observation = prevDev;
         if (
           prevDev &&
           prevDev.client_kind === clientKind &&
@@ -1062,12 +1071,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       fetchFn,
     });
 
-    // Only a fully accepted sync can resolve the block observed by this request.
-    if (blockedAt != null && now >= blockedAt && safeVersion(clientVersion) && !unverifiedHostedTotals &&
-        accountStatus !== 'mismatch' && !integrityBlockedCount && !body.incompleteSync && accepted === buckets.length) {
-      await db.run(`UPDATE device_version_blocks SET recovered_at=?, recovered_version=?
-        WHERE member_id=? AND device_id=? AND blocked_at=? AND recovered_at IS NULL`,
-        [now, safeVersion(clientVersion), member.id, deviceId, blockedAt]);
+    // The legacy uploader filled intermediate batches and only attached snapshot metadata to its last batch.
+    const finalBatch = body.incompleteSync === undefined
+      ? buckets.length < MAX_BUCKETS_PER_SYNC || Object.hasOwn(body, 'odometer') || Object.hasOwn(body, 'usageThroughAt')
+      : body.incompleteSync === false;
+    const version = safeVersion(clientVersion);
+    if (version && observation && version !== observation.success_version && finalBatch &&
+        !unverifiedHostedTotals && accountStatus !== 'mismatch' && !integrityBlockedCount && accepted === buckets.length) {
+      // Compare the observed revision as well as time: two requests can start in the same millisecond.
+      await db.run(`INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
+          success_version=excluded.success_version, success_at=excluded.success_at
+        WHERE block_revision=? AND excluded.success_at >= MAX(COALESCE(blocked_at,0), COALESCE(success_at,0))`,
+        [member.id, deviceId, version, now, observation.block_revision ?? 0]);
     }
     return jsonRes({
       ok: true,

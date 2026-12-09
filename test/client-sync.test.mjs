@@ -455,3 +455,63 @@ for (const renamed of [false, true]) {
     assert.equal(events.n, 0);
   });
 }
+
+test('manual CLI preserves an unacknowledged SQLite bucket beyond the next scan window', async t => {
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.port;
+  const admin = { url, adminKey: 'fixture' };
+  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+  await joinFamilyBoard(member.inviteUri, { home });
+  const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const usage = new DatabaseSync(join(dir, 'fixture.db'));
+  usage.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  usage.prepare('INSERT INTO steps VALUES (15,3,?)').run(makeStepMetadata({ tsMs: Date.now() - 30 * 24 * HOUR_MS, input: 100 }));
+  usage.close();
+  const setFloor = v => adminApiRequest({ ...admin, path: '/api/admin/settings', method: 'PATCH', body: { minClientVersion: v } });
+  await setFloor('9.0.0');
+  await assert.rejects(runCli(home, url, ['sync', '--no-probe']), /agy-family update/);
+  assert.equal((await server.db.get('SELECT COUNT(*) AS n FROM usage_buckets')).n, 0);
+  await setFloor('0.1.0');
+  await runCli(home, url, ['sync', '--no-probe', '--days', '7']);
+  assert.equal((await server.db.get('SELECT SUM(steps) AS n FROM usage_buckets')).n, 1);
+  assert.ok(!existsSync(join(clientConfigDir(home), 'pending-buckets.json')));
+});
+
+test('saved usage stays scoped to the original binding, member and device', async t => {
+  const binding = hashEmailSha256('fixture@example.test');
+  const original = { url: 'https://board.test', token: 'fixture', memberId: 'one', expectedEmailHash: binding };
+  const deviceId = 'device-one';
+  const bucket = { hourMs: 123, model: 'fixture', steps: 1, source: 'cli' };
+  const verified = { status: 'verified', emailHash: binding };
+  for (const change of ['account', 'device', 'member', 'binding']) {
+    const home = profile(t);
+    await assert.rejects(pushClientSync({ home, cfg: original, nextSyncedHashes: {}, payload: {
+      deviceId, account: verified, buckets: [bucket],
+    }, fetchFn: async () => new Response('', { status: 426 }) }));
+    const cfg = { ...original };
+    const payload = { deviceId, account: verified, buckets: [] };
+    if (change === 'device') payload.deviceId = 'device-two';
+    if (change === 'member') cfg.memberId = 'two';
+    if (change === 'binding') cfg.expectedEmailHash = hashEmailSha256('other@example.test');
+    if (change === 'account') payload.account = { status: 'mismatch' };
+    const capture = async (_, opts) => {
+      const request = JSON.parse(opts.body);
+      assert.equal(request.buckets.length, 0);
+      if (change === 'account') assert.equal(request.incompleteSync, true);
+      return Response.json({ ok: true, acceptedBuckets: 0 });
+    };
+    await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: capture });
+    if (change === 'account') {
+      let sent;
+      await pushClientSync({ home, cfg, payload: { ...payload, account: verified }, nextSyncedHashes: {},
+        fetchFn: async (_, opts) => {
+          sent = JSON.parse(opts.body).buckets;
+          return Response.json({ ok: true, acceptedBuckets: sent.length });
+        } });
+      assert.deepEqual(sent, [bucket]);
+    }
+  }
+});

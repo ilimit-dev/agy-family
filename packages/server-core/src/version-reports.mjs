@@ -4,13 +4,12 @@ import { compareSemverStr } from './quota-alerts.mjs';
 export async function deviceVersionReports(db, minimum, memberId) {
   // Include first-contact blocks that have no corresponding device telemetry yet.
   const filter = memberId ? ' WHERE member_id=?' : '';
-  const rows = await db.all(`WITH keys AS (
-      SELECT member_id, device_id FROM member_devices${filter} UNION
-      SELECT member_id, device_id FROM device_version_blocks${filter})
-    SELECT k.*, d.client_version, d.last_seen_at, b.blocked_version, b.blocked_at, b.recovered_version, b.recovered_at
-    FROM keys k LEFT JOIN member_devices d USING(member_id,device_id)
-    LEFT JOIN device_version_blocks b USING(member_id,device_id) ORDER BY k.member_id,k.device_id`,
-    memberId ? [memberId, memberId] : []);
+  const rows = await db.all(`SELECT member_id, device_id, blocked_version, blocked_at, success_at, success_version
+    FROM device_version_state${filter}
+    UNION ALL SELECT d.member_id,d.device_id,NULL,NULL,NULL,NULL FROM member_devices d
+    WHERE ${memberId ? 'd.member_id=? AND' : ''} NOT EXISTS (
+      SELECT 1 FROM device_version_state s WHERE s.member_id=d.member_id AND s.device_id=d.device_id
+    ) ORDER BY member_id,device_id`, memberId ? [memberId, memberId] : []);
   const groups = new Map();
   for (const row of rows) {
     if (!groups.has(row.member_id)) groups.set(row.member_id, []);
@@ -28,11 +27,11 @@ export async function deviceVersionReports(db, minimum, memberId) {
       }
     }
     groups.set(id, devices.map((d) => {
-      const pending = d.blocked_at != null && d.recovered_at == null;
-      const useRecovery = d.recovered_at != null && d.recovered_at >= d.last_seen_at;
-      const version = safeVersion(pending ? d.blocked_version : useRecovery ? d.recovered_version : d.client_version);
+      const pending = d.blocked_at != null && d.success_at == null;
+      const recoveredAt = d.blocked_at != null ? d.success_at : null;
+      const version = safeVersion(pending ? d.blocked_version : d.success_version);
       const below = minVersion && (!version || compareSemverStr(version, minVersion) < 0);
-      const status = pending && below ? 'blocked' : below && version ? 'update' : d.recovered_at ? 'recovered' : 'ok';
+      const status = pending && below ? 'blocked' : below && version ? 'update' : recoveredAt ? 'recovered' : 'ok';
       // Never reveal a full ID, even when two suffixes collide.
       let suffix = '';
       for (let n = 4; n < d.device_id.length; n++) {
@@ -42,8 +41,8 @@ export async function deviceVersionReports(db, minimum, memberId) {
           break;
         }
       }
-      return { suffix, version, minVersion, status, blockedAt: d.blocked_at, recoveredAt: d.recovered_at,
-        observedAt: pending ? d.blocked_at : Math.max(d.last_seen_at || 0, d.recovered_at || 0) };
+      return { suffix, version, minVersion, status, blockedAt: d.blocked_at, recoveredAt,
+        observedAt: pending ? d.blocked_at : d.success_at };
     }));
   }
   return groups;

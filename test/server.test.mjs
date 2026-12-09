@@ -4296,15 +4296,20 @@ test('device recovery scopes first-contact blocks and waits for a successful mat
   await sync('firstXabcd', '1.0.0');
   await setMinimum('2.0.0');
   assert.equal((await reports())[0].status, 'update');
+  // A partial high-version upload cannot clear a policy-only warning.
+  await sync('firstXabcd', '2.0.0', { incompleteSync: true });
+  assert.equal((await reports())[0].status, 'update');
   for (const [id, version] of [['firstXabcd', '1.0.0'], ['otherYabcd', undefined]]) {
     const res = await sync(id, version);
     assert.equal(res.status, 426);
     assert.equal((await res.json()).updateRequired, true);
   }
-  const blocked = await reports();
+  let blocked = await reports();
   assert.deepEqual(blocked.map(d => [d.suffix, d.status, d.version]), [['Xabcd', 'blocked', '1.0.0'], ['Yabcd', 'blocked', '']]);
   await sync('firstXabcd', '1.0.0');
-  assert.deepEqual(await reports(), blocked);
+  const previousBlock = blocked;
+  blocked = await reports();
+  assert.ok(blocked[0].blockedAt > previousBlock[0].blockedAt);
   for (const headers of [{}, { Authorization: 'Bearer ' + b.token }]) {
     assert.equal((await detail(headers)).versionReports, undefined);
   }
@@ -4318,7 +4323,7 @@ test('device recovery scopes first-contact blocks and waits for a successful mat
   assert.deepEqual(await reports(), blocked);
   const run = db.run;
   db.run = (sql, params) => {
-    if (sql.includes('SET recovered_at=')) throw new Error('fixture final write failure');
+    if (sql.includes('success_version=excluded.success_version')) throw new Error('fixture final write failure');
     return run(sql, params);
   };
   assert.equal((await sync('firstXabcd', '2.0.0')).status, 500);
@@ -4333,6 +4338,49 @@ test('device recovery scopes first-contact blocks and waits for a successful mat
   assert.equal(recovered[0].version, '2.1.0');
   assert.ok(recovered[0].recoveredAt > recovered[0].blockedAt);
   assert.deepEqual(recovered[1], blocked[1]);
+  // An older success cannot be reused after raising the floor a second time.
+  await setMinimum('3.0.0');
+  await sync('firstXabcd', '3.0.0', { incompleteSync: true });
+  assert.equal((await reports())[0].status, 'update');
+  await setMinimum('2.0.0');
   await sync('firstXabcd', '1.0.0');
   assert.equal((await reports())[0].status, 'blocked');
+
+  // Actual v0.6.54 wire shape: a full non-final batch has no snapshot metadata.
+  const hour = Math.floor(now / 3600000) * 3600000;
+  const batch = Array.from({ length: 1000 }, (_, i) => ({
+    hourMs: hour - Math.floor(i / 2) * 3600000, source: i % 2 ? 'cli' : 'desktop',
+    model: 'Gemini 4 Neon', steps: 1, inputTokens: 100,
+  }));
+  const intermediate = await sync('firstXabcd', '2.1.0', { buckets: batch });
+  assert.equal((await intermediate.json()).acceptedBuckets, 1000);
+  assert.equal((await reports())[0].status, 'blocked');
+  await sync('firstXabcd', '2.1.0', { buckets: batch, odometer: null });
+  assert.equal((await reports())[0].status, 'recovered');
+
+  // Pause a successful response at its final write and interleave another 426.
+  await sync('firstXabcd', '1.0.0');
+  const arrived = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  db.run = async (sql, params) => {
+    if (sql.includes('success_version=excluded.success_version')) {
+      arrived.resolve();
+      await resume.promise;
+    }
+    return run(sql, params);
+  };
+  const inflight = sync('firstXabcd', '2.1.0');
+  await arrived.promise;
+  await sync('firstXabcd', '1.0.0');
+  resume.resolve();
+  assert.equal((await inflight).status, 200);
+  db.run = run;
+  assert.equal((await reports())[0].status, 'blocked');
+
+  // Registered devices retain their slots; rejected-only identities are bounded.
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await sync('blocked-only-' + i, '1.0.0')).status, 426);
+  }
+  assert.equal((await reports()).length, 9); // one registered and eight first-contact blocks
+  assert.equal((await db.get("SELECT COUNT(DISTINCT device_id) AS n FROM integrity_events WHERE kind='version.blocked'")).n, 9);
 });
