@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, symlinkSync, linkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1883,6 +1884,36 @@ test('hosted root discovery follows Orca platform profiles and T3 Code instance 
   assert.equal(orcaCache.fingerprints[0].length, 22);
 });
 
+test('mixed v5 hex and base64url cache fingerprints count migrated steps once', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-mixed-cache-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, 'orca', 'agy-sessions', 'a'.repeat(32), 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const blob = makeStepMetadata({ tsMs: Date.now() - 60_000, input: 100 });
+  const first = join(dir, 'first.db');
+  const second = join(dir, 'second.db');
+  for (const file of [first, second]) {
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(blob);
+    db.close();
+  }
+  const roots = [{ source: 'orca', dir }];
+  const initial = await scanLocalUsage({ roots });
+  assert.equal(initial.entries.length, 1);
+  const cache = initial.nextCache;
+  const compact = createHash('sha256').update(blob).digest('base64url').slice(0, 22);
+  assert.equal(cache[first].fingerprints[0], compact);
+  assert.equal(cache[second].fingerprints[0], compact);
+
+  // Simulate one file cached before the compact-fingerprint upgrade and one after it.
+  cache[first].fingerprints[0] = createHash('sha256').update(blob).digest('hex');
+  const mixed = await scanLocalUsage({ roots, fileCache: cache });
+  assert.equal(mixed.cachedDbs, 2);
+  assert.equal(mixed.entries.length, 1);
+  assert.equal(mixed.odometer.allTimeSteps, 1);
+});
+
 test('physical aliases count once and inaccessible hosted roots do not block bound native usage', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-alias-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -2045,6 +2076,46 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
   const orcaOnly = await scanLocalUsage({ home: migHome, roots: migRoots, sourceFilter: 'orca', fileCache: initial.nextCache });
   assert.ok(orcaOnly.entries.length > 0);
   assert.ok(orcaOnly.entries.every((e) => e.source === 'orca'));
+});
+
+test('trustHostedSources still excludes wrong-account and API-key inode aliases', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-hosted-alias-auth-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const familyEmail = 'alice@family.example';
+  const personalEmail = 'alice.personal@other.example';
+  const expectedHash = hashEmailSha256(familyEmail);
+  const makeJwt = (email) =>
+    `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ email, email_verified: true })).toString('base64url')}.sig`;
+  const apiDir = join(home, '.t3', 'userdata', 'providers', 'antigravity', '2'.repeat(64), 'antigravity-acp', 'conversations');
+  const otherDir = join(home, '.t3', 'userdata', 'providers', 'antigravity', '3'.repeat(64), 'antigravity-acp', 'conversations');
+  const nativeDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  for (const dir of [apiDir, otherDir, nativeDir]) mkdirSync(dir, { recursive: true });
+  const apiDb = join(apiDir, 'api.db');
+  const otherDb = join(otherDir, 'other.db');
+  const nativeDb = join(nativeDir, 'native.db');
+  for (const file of [apiDb, otherDb, nativeDb]) writeFileSync(file, '');
+  linkSync(apiDb, join(nativeDir, 'api-alias.db'));
+  linkSync(otherDb, join(nativeDir, 'other-alias.db'));
+  writeFileSync(join(apiDir, '..', 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeFileSync(join(otherDir, '..', 'acp_token.json'), JSON.stringify({ id_token: makeJwt(personalEmail) }));
+  const reader = {
+    name: 'fixture',
+    readStepMetadata: (file) => [makeStepMetadata({ tsMs: Date.now(), input: file === nativeDb ? 1 : 100 })],
+  };
+  const scan = await scanLocalUsage({
+    roots: [
+      { source: 't3code', dir: apiDir },
+      { source: 't3code', dir: otherDir },
+      { source: 'cli', dir: nativeDir },
+    ],
+    reader,
+    expectedEmailHash: expectedHash,
+    trustHostedSources: true,
+  });
+  assert.deepEqual(scan.entries.map((entry) => entry.source), ['cli']);
+  assert.equal(scan.entries.length, 1);
+  assert.equal(scan.odometer.dbFiles, 1);
+  assert.equal(scan.scannedDbs, 1);
 });
 
 test('Orca cross-volume fallback uses the Windows runtime user profile', (t) => {

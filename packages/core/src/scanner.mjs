@@ -140,6 +140,16 @@ function sessionKey(source, file, rootId = '') {
   return source + (rootId ? ':' + rootId : '') + ':' + file;
 }
 
+// Early v5 caches stored the full SHA-256 hex digest; newer v5 caches store a
+// truncated base64url digest. Normalize both so mixed caches share step identity.
+function cacheStepFingerprint(value) {
+  if (typeof value !== 'string') return '';
+  if (/^[a-f0-9]{64}$/i.test(value)) {
+    return Buffer.from(value, 'hex').toString('base64url').slice(0, 22);
+  }
+  return value;
+}
+
 // Keep billing sources and session watermarks stable across Orca moves and forks.
 function reconcileOrcaSteps(files, previous, roots) {
   if (!files.some((file) => file.source === 'orca')) return;
@@ -156,7 +166,7 @@ function reconcileOrcaSteps(files, previous, roots) {
     record.entries.forEach((entry, index) => {
       const key = numeric
         ? JSON.stringify([entry.ts, entry.model, entry.input, entry.output, entry.cacheRead, entry.thinking])
-        : record.fingerprints?.[index];
+        : cacheStepFingerprint(record.fingerprints?.[index]);
       if (!key) return;
       const ordinal = repeats.get(key) || 0;
       repeats.set(key, ordinal + 1);
@@ -417,13 +427,16 @@ export async function scanLocalUsage({
         stat = statSync(fullPath);
         const biStat = statSync(fullPath, { bigint: true });
         fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
-        if (!isHostedUsageSource(source) && cleanExpected && !trustHostedSources) {
+        if (!isHostedUsageSource(source) && cleanExpected) {
           if (skippedHostedFileIds.has(fileId)) continue;
           const realFile = realpathSync.native(fullPath);
           const inferredFileHosted = inferHostedSourceFromRealPath(realFile);
           if (inferredFileHosted) {
             const fileAuth = inspectHostedRootAuth(dirname(realFile));
-            if (fileAuth.kind !== 'oauth' || fileAuth.emailHash !== cleanExpected) {
+            const excluded = fileAuth.kind === 'non-oauth' ||
+              (fileAuth.kind === 'oauth' && fileAuth.emailHash !== cleanExpected) ||
+              (fileAuth.kind === 'unverified' && !trustHostedSources);
+            if (excluded) {
               if (fileAuth.kind === 'unverified') {
                 skippedHostedDbs += 1;
                 skippedHostedSources.add(inferredFileHosted);
