@@ -37,19 +37,24 @@ function eventInput(b) {
   return JSON.stringify(targets);
 }
 
+const validEpochs = `NOT EXISTS (
+  SELECT 1 FROM json_each(?) t WHERE json_extract(t.value,'$.epoch') !=
+    (SELECT coalesce(max(epoch + (revoked_at IS NOT NULL)),1) FROM machine_enrollments
+     WHERE machine_id=json_extract(t.value,'$.machineId'))
+)`;
+
 async function publish(db, b, preview, now) {
   const targets = eventInput(b);
   if (!targets) return invalid();
-  if (preview) return reply({ targets: JSON.parse(targets), payload: b.payload });
+  if (preview) {
+    const row = await db.get(`SELECT ${validEpochs} AS valid`, [targets]);
+    return row.valid ? reply({ targets: JSON.parse(targets), payload: b.payload }) : conflict();
+  }
   const { targetVersion, releaseDigest, trustEpoch } = b.payload;
   // Freeze the roster and materialize its deliveries in one commit, including future enrollments.
   await db.batch([
     stmt(`INSERT INTO update_events(event_id,targets_json,target_version,release_digest,trust_epoch,state,created_at)
-          SELECT ?,?,?,?,?,'active',? WHERE NOT EXISTS (
-            SELECT 1 FROM json_each(?) t WHERE json_extract(t.value,'$.epoch') !=
-              (SELECT coalesce(max(epoch + (revoked_at IS NOT NULL)),1) FROM machine_enrollments
-               WHERE machine_id=json_extract(t.value,'$.machineId'))
-          ) ON CONFLICT(event_id) DO NOTHING`,
+          SELECT ?,?,?,?,?,'active',? WHERE ${validEpochs} ON CONFLICT(event_id) DO NOTHING`,
     b.eventId, targets, targetVersion, releaseDigest, trustEpoch, now, targets),
     audit('publish', now, b.eventId),
     stmt(`INSERT OR IGNORE INTO update_deliveries(event_id,machine_id,epoch,state)
@@ -83,15 +88,24 @@ export async function handleUpdateAdmin({ request, path, db, now }) {
   if (request.method === 'GET' && machine) {
     const enrollments = await db.all('SELECT epoch,enrolled_at,revoked_at FROM machine_enrollments WHERE machine_id=? ORDER BY epoch', [machine[1]]);
     const history = await db.all('SELECT * FROM update_audit WHERE machine_id=? ORDER BY id', [machine[1]]);
-    return reply({ machineId: machine[1], enrollments, audit: history });
+    const profiles = await db.all(`SELECT epoch,profile_id,member_id,member_device_id,associated_at FROM update_profile_proofs
+      WHERE machine_id=? AND associated_at IS NOT NULL ORDER BY epoch,profile_id`, [machine[1]]);
+    return reply({ machineId: machine[1], enrollments, profiles, audit: history });
   }
   const event = path.match(/^\/api\/admin\/update-events\/([a-f0-9]{32})(?:\/(pause|cancel|retry))?$/);
   if (request.method === 'GET' && event && !event[2]) {
-    const row = await db.get('SELECT * FROM update_events WHERE event_id=?', [event[1]]);
+    // One SELECT gives the event, deliveries and audit the same SQLite/D1 snapshot.
+    const row = await db.get(`SELECT e.*,
+      (SELECT json_group_array(json_object('event_id',event_id,'machine_id',machine_id,'epoch',epoch,
+        'attempt',attempt,'state',state,'claim_id',claim_id)) FROM
+        (SELECT * FROM update_deliveries WHERE event_id=e.event_id ORDER BY machine_id)) AS deliveries,
+      (SELECT json_group_array(json_object('id',id,'action',action,'event_id',event_id,'machine_id',machine_id,
+        'epoch',epoch,'at',at)) FROM
+        (SELECT * FROM update_audit WHERE event_id=e.event_id ORDER BY id)) AS audit
+      FROM update_events e WHERE event_id=?`, [event[1]]);
     if (!row) return error('UNKNOWN_EVENT', 404);
-    const deliveries = await db.all('SELECT * FROM update_deliveries WHERE event_id=? ORDER BY machine_id', [event[1]]);
-    const history = await db.all('SELECT * FROM update_audit WHERE event_id=? ORDER BY id', [event[1]]);
-    return reply({ event: row, deliveries, audit: history });
+    const { deliveries, audit, ...eventRow } = row;
+    return reply({ event: eventRow, deliveries: JSON.parse(deliveries), audit: JSON.parse(audit) });
   }
   if (request.method !== 'POST') return null;
   const base = '/api/admin/update-events';
@@ -127,20 +141,21 @@ export async function handleUpdateAdmin({ request, path, db, now }) {
   return reply({ controlFamilyId: family.family_id, ticket, expiresAt }, 201);
 }
 
-async function enroll(db, b, now) {
+async function enroll(db, b, nowFn) {
   if (!fields(b, 'ticket', 'proof', 'controlFamilyId', 'machineId', 'epoch')
       || !matches(b.ticket, /^pair_[a-f0-9]{48}$/) || !matches(b.proof, hash)
       || !matches(b.machineId, id) || !matches(b.controlFamilyId, id) || !positive(b.epoch)) return invalid();
   const credential = randomToken('machine');
-  const ticketHash = await sha256Hex(b.ticket);
+  const [ticketHash, challenge, credentialHash] = await Promise.all([b.ticket, b.proof, credential].map(sha256Hex));
+  const now = nowFn();
   const [r] = await db.batch([
     stmt(`UPDATE pairing_tickets SET consumed_at=? WHERE ticket_hash=? AND machine_id=? AND epoch=?
-      AND challenge=? AND consumed_at IS NULL AND expires_at>? AND ?=(SELECT family_id FROM update_family)
+      AND challenge=? AND consumed_at IS NULL AND expires_at>max(?,CAST(unixepoch('subsec')*1000 AS INTEGER)) AND ?=(SELECT family_id FROM update_family)
       AND epoch=(SELECT coalesce(max(epoch),0)+1 FROM machine_enrollments WHERE machine_id=?)
       AND NOT EXISTS(SELECT 1 FROM machine_enrollments WHERE machine_id=? AND revoked_at IS NULL)`,
-    now, ticketHash, b.machineId, b.epoch, await sha256Hex(b.proof), now, b.controlFamilyId, b.machineId, b.machineId),
+    now, ticketHash, b.machineId, b.epoch, challenge, now, b.controlFamilyId, b.machineId, b.machineId),
     stmt(`INSERT INTO machine_enrollments(machine_id,epoch,credential_hash,enrolled_at)
-      SELECT ?,?,?,? WHERE changes()>0`, b.machineId, b.epoch, await sha256Hex(credential), now),
+      SELECT ?,?,?,? WHERE changes()>0`, b.machineId, b.epoch, credentialHash, now),
     audit('enroll', now, null, b.machineId, b.epoch),
   ]);
   return changed(r) ? reply({ credential, epoch: b.epoch }, 201) : error('PAIRING_DENIED', 403);
@@ -182,10 +197,65 @@ async function acknowledge(db, key, b, credential, now) {
   return receipt ? reply({ outcome: b.outcome, receivedAt: receipt.received_at }) : conflict();
 }
 
-export async function handleUpdateClient({ request, path, db, now }) {
+async function memberProfile({ request, path, db, nowFn, auth }) {
+  const caller = await auth.resolveCallerAuth(request, nowFn());
+  if (caller.rateLimited) return error('RATE_LIMITED', 429);
+  if (caller.via !== 'member-token') return error('MEMBER_UNAUTHORIZED', 401);
+  const b = await readJsonBody(request, 4096);
+  const memberHash = await sha256Hex(extractBearer(request));
+  const activeMember = 'EXISTS(SELECT 1 FROM members WHERE id=? AND token_hash=? AND active=1)';
+  if (path.endsWith('/challenge')) {
+    if (!fields(b, 'machineId', 'epoch', 'profileId', 'memberDeviceId') || !matches(b.machineId, id)
+        || !positive(b.epoch) || !matches(b.profileId, id) || !matches(b.memberDeviceId, /^[a-zA-Z0-9_-]{1,32}$/)) return invalid();
+    const challenge = randomToken('profile');
+    const challengeHash = await sha256Hex(challenge);
+    const now = nowFn();
+    const expiresAt = now + 60000;
+    const [, result] = await db.batch([
+      stmt('DELETE FROM update_profile_proofs WHERE associated_at IS NULL AND expires_at<=?', now),
+      stmt(`INSERT INTO update_profile_proofs(challenge_hash,machine_id,epoch,profile_id,member_id,member_device_id,expires_at)
+        SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM machine_enrollments WHERE machine_id=? AND epoch=?
+        AND revoked_at IS NULL) AND ${activeMember}`, challengeHash, b.machineId, b.epoch, b.profileId, caller.memberId,
+      b.memberDeviceId, expiresAt, b.machineId, b.epoch, caller.memberId, memberHash),
+    ]);
+    return changed(result) ? reply({ challenge, expiresAt }, 201) : conflict();
+  }
+  if (!fields(b, 'proof') || !matches(b.proof, /^assoc_[a-f0-9]{48}$/)) return invalid();
+  const proofHash = await sha256Hex(b.proof);
+  const now = nowFn();
+  // Consume once, with the member and the enrollment still live. The associated row
+  // remains the durable mapping for this epoch; a different member cannot overwrite it.
+  const [result] = await db.batch([
+    stmt(`UPDATE update_profile_proofs AS p SET associated_at=?
+      WHERE proof_hash=? AND member_id=? AND associated_at IS NULL
+      AND expires_at>max(?,CAST(unixepoch('subsec')*1000 AS INTEGER)) AND ${activeMember}
+      AND EXISTS(SELECT 1 FROM machine_enrollments m WHERE m.machine_id=p.machine_id AND m.epoch=p.epoch AND m.revoked_at IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM update_profile_proofs a WHERE a.machine_id=p.machine_id AND a.epoch=p.epoch
+        AND a.profile_id=p.profile_id AND a.associated_at IS NOT NULL)`, now, proofHash, caller.memberId, now, caller.memberId, memberHash),
+    stmt(`INSERT INTO update_audit(action,at,machine_id,epoch)
+      SELECT 'associate-profile',?,machine_id,epoch FROM update_profile_proofs WHERE proof_hash=? AND changes()>0`, now, proofHash),
+  ]);
+  return changed(result) ? reply({ associated: true }) : error('ASSOCIATION_DENIED', 403);
+}
+
+async function machineProfileProof(db, b, credential, nowFn) {
+  if (!fields(b, 'challenge') || !matches(b.challenge, /^profile_[a-f0-9]{48}$/)) return invalid();
+  const proof = randomToken('assoc');
+  const [proofHash, challengeHash] = await Promise.all([proof, b.challenge].map(sha256Hex));
+  const result = await db.run(`UPDATE update_profile_proofs AS p SET proof_hash=? WHERE challenge_hash=?
+    AND associated_at IS NULL AND proof_hash IS NULL AND expires_at>max(?,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    AND EXISTS(SELECT 1 FROM machine_enrollments m WHERE m.machine_id=p.machine_id AND m.epoch=p.epoch
+    AND m.credential_hash=? AND m.revoked_at IS NULL)`, [proofHash, challengeHash, nowFn(), credential]);
+  return changed(result) ? reply({ proof }, 201) : error('ASSOCIATION_DENIED', 403);
+}
+
+export async function handleUpdateClient({ request, path, db, now, nowFn, auth }) {
+  if (request.method === 'POST' && ['/api/client/profiles/challenge', '/api/client/profiles/associate'].includes(path)) {
+    return memberProfile({ request, path, db, nowFn, auth });
+  }
   if (!path.startsWith('/api/client/machines/') && !path.startsWith('/api/client/update-events')) return null;
   if (request.method === 'POST' && path === '/api/client/machines/enroll') {
-    return enroll(db, await readJsonBody(request, 4096), now);
+    return enroll(db, await readJsonBody(request, 4096), nowFn);
   }
   const token = extractBearer(request);
   const unauthorized = () => error('MACHINE_UNAUTHORIZED', 401);
@@ -203,6 +273,7 @@ export async function handleUpdateClient({ request, path, db, now }) {
   }
   if (request.method !== 'POST') return null;
   const b = await readJsonBody(request, 4096);
+  if (path === '/api/client/machines/profile-proof') return machineProfileProof(db, b, credential, nowFn);
   if (path === '/api/client/machines/rotate-credential') {
     if (!fields(b)) return invalid();
     const next = randomToken('machine');

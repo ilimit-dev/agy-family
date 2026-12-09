@@ -176,7 +176,7 @@ export function createApp({
         return jsonRes({ ...detail, serverVersion: SERVER_VERSION }, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
       }
 
-      const updates = await handleUpdateClient({ request, path, db, now });
+      const updates = await handleUpdateClient({ request, path, db, now, nowFn, auth });
       if (updates) return updates;
 
       const syncRes = await handleSyncRoute({ request, url, path, now, ctx });

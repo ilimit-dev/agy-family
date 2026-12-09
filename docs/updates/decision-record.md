@@ -12,4 +12,6 @@
 | 灰度阈值、观察期、门禁权限 | 活动使用显式机器名单；无自动扩批，无自动提升门禁 |
 | 开发基线 | 使用 owner fork 已合并会话用量修复的 main |
 
-复现闭环可运行 `node --test test/update-control.test.mjs`。测试在内存数据库发布活动并配对测试机器，覆盖领取、回执、管理员查询与竞态，不连接生产服务。
+复现闭环可运行 `node --test test/update-control.test.mjs test/profile-ipc.test.mjs`。测试在内存数据库发布活动并配对测试机器，覆盖领取、回执、管理员查询与竞态，不连接生产服务。
+
+设置环境变量 `MINIFLARE_MODULE` 为已安装的 Miniflare 4 模块入口后，同一合同还会在本地 workerd 的两个独立 D1 数据库上执行。

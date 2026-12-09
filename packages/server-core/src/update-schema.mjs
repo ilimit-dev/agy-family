@@ -1,4 +1,4 @@
-// Keep in sync with Worker migration 0015_update_control.sql.
+// Keep in sync with the numbered update migrations.
 export const UPDATE_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS update_family (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -61,4 +61,16 @@ export const UPDATE_SCHEMA = [
   at INTEGER NOT NULL
 )`,
   `CREATE INDEX IF NOT EXISTS event_audit ON update_audit(event_id, id)`,
+  `CREATE TABLE IF NOT EXISTS update_profile_proofs (
+  challenge_hash TEXT PRIMARY KEY,
+  proof_hash TEXT UNIQUE,
+  machine_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  profile_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  member_device_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  associated_at INTEGER
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS associated_profile ON update_profile_proofs(machine_id, epoch, profile_id) WHERE associated_at IS NOT NULL`,
 ];

@@ -9,18 +9,33 @@ import { createD1Adapter } from '../packages/worker/src/index.mjs';
 import { createMockD1Binding } from './fixtures/d1.mjs';
 
 test('runtime schema matches the numbered Worker migration', () => {
-  const migration = readFileSync(new URL('../packages/worker/migrations/0015_update_control.sql', import.meta.url), 'utf8');
+  const migration = ['0015_update_control', '0016_update_profiles'].map((name) =>
+    readFileSync(new URL('../packages/worker/migrations/' + name + '.sql', import.meta.url), 'utf8')).join('');
   assert.equal(UPDATE_SCHEMA.join(';\n') + ';\n', migration);
 });
 
-for (const backend of ['SQLite', 'D1 adapter']) {
+const backends = ['SQLite', 'D1 adapter'];
+if (process.env.MINIFLARE_MODULE) backends.push('workerd D1');
+
+for (const backend of backends) {
   test(backend + ' simulated publication, enrollment and delivery contract', async (t) => {
-    const binding = backend === 'SQLite' ? createSqliteAdapter() : createMockD1Binding();
-    const db = backend === 'SQLite' ? binding : createD1Adapter(binding);
-    t.after(() => binding.close());
-    const secondBinding = backend === 'SQLite' ? createSqliteAdapter() : createMockD1Binding();
-    const secondDb = backend === 'SQLite' ? secondBinding : createD1Adapter(secondBinding);
-    t.after(() => secondBinding.close());
+    let db;
+    let secondDb;
+    if (backend === 'workerd D1') {
+      const { Miniflare } = await import(process.env.MINIFLARE_MODULE);
+      const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['FIRST', 'SECOND'] });
+      t.after(() => mf.dispose());
+      db = createD1Adapter(await mf.getD1Database('FIRST'));
+      secondDb = createD1Adapter(await mf.getD1Database('SECOND'));
+    } else {
+      const open = () => {
+        const binding = backend === 'SQLite' ? createSqliteAdapter() : createMockD1Binding();
+        t.after(() => binding.close());
+        return backend === 'SQLite' ? binding : createD1Adapter(binding);
+      };
+      db = open();
+      secondDb = open();
+    }
     let now = Date.now();
     let app = createApp({ db, adminKey: 'test-key', nowFn: () => now });
     const admin = { 'X-Admin-Key': 'test-key' };
@@ -55,6 +70,9 @@ for (const backend of ['SQLite', 'D1 adapter']) {
       await call(events, { ...input, payload: { ...payload, targetVersion } }, admin, 400);
     }
     await call(events, { ...input, payload: { ...payload, url: 'invalid' } }, admin, 400);
+    const future = { ...input, targets: [{ ...target, epoch: 2 }] };
+    await call(events + '/preview', future, admin, 409);
+    await call(events, future, admin, 409);
     await call(events + '/preview', input, admin);
     assert.equal((await db.get('SELECT count(*) AS n FROM update_events')).n, 0);
     await call(events, input, admin);
@@ -65,7 +83,16 @@ for (const backend of ['SQLite', 'D1 adapter']) {
     const issue = (epoch = 1) => call(tickets, { machineId, epoch, challenge }, admin, 201);
     const redeem = (ticket) => ({ ...target, proof, controlFamilyId: ticket.controlFamilyId, ticket: ticket.ticket });
     const expired = await issue();
-    now = expired.expiresAt;
+    // This request starts one millisecond before expiry; finish its body at the deadline.
+    now = expired.expiresAt - 1;
+    const delayed = new ReadableStream({
+      pull(controller) {
+        now = expired.expiresAt;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ updateProtocol: 1, ...redeem(expired) })));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    assert.equal((await app(new Request('https://board.test' + enroll, { method: 'POST', body: delayed, duplex: 'half' }))).status, 403);
     await call(enroll, redeem(expired), {}, 403);
     const ticket = await issue();
     await call(enroll, { ...redeem(ticket), proof: randomHex(32) }, {}, 403);
@@ -81,11 +108,41 @@ for (const backend of ['SQLite', 'D1 adapter']) {
     const next = await call('/api/client/machines/rotate-credential', {}, old);
     await call(poll, undefined, old, 401);
     const device = bearer(next.credential);
+    // A member challenge and a live machine credential are both necessary to link a profile.
+    const member = await call('/api/admin/members', { name: 'Profile owner' }, admin, 201);
+    const stranger = await call('/api/admin/members', { name: 'Other profile' }, admin, 201);
+    const memberAuth = bearer(member.token);
+    const profile = { ...target, profileId: randomHex(), memberDeviceId: 'test_device' };
+    const challengePath = '/api/client/profiles/challenge';
+    const proofPath = '/api/client/machines/profile-proof';
+    const associate = '/api/client/profiles/associate';
+    await call(challengePath, profile, {}, 401);
+    const association = await call(challengePath, profile, memberAuth, 201);
+    const localChallenge = { challenge: association.challenge };
+    await call(proofPath, localChallenge, memberAuth, 401);
+    const peerTicket = await call(tickets, { ...otherMachine, challenge }, admin, 201);
+    const peer = await call(enroll, { ...redeem(peerTicket), ...otherMachine }, {}, 201);
+    await call(proofPath, localChallenge, bearer(peer.credential), 403);
+    const { proof: machineProof } = await call(proofPath, localChallenge, device, 201);
+    await call(proofPath, localChallenge, device, 403);
+    await call(associate, { proof: machineProof }, bearer(stranger.token), 403);
+    await call(associate, { proof: machineProof }, memberAuth);
+    await call(associate, { proof: machineProof }, memberAuth, 403);
+    const profileHistory = await call('/api/admin/machines/' + machineId, undefined, admin);
+    assert.equal(profileHistory.profiles[0].member_id, member.member.id);
+    assert.equal(profileHistory.profiles[0].profile_id, profile.profileId);
+    assert.equal((await db.get('SELECT count(*) AS n FROM member_devices')).n, 0);
+    const expiring = await call(challengePath, { ...profile, profileId: randomHex() }, memberAuth, 201);
+    now = expiring.expiresAt;
+    await call(proofPath, { challenge: expiring.challenge }, device, 403);
     await db.run("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES ('minClientVersion','99.0.0',?)", [now]);
-    assert.equal((await call(poll, undefined, device)).deliveries[0].eventId, eventId);
-    const claim = poll + '/' + eventId + '/claim';
-    const acks = poll + '/' + eventId + '/acks';
-    const lease = { claimId: randomHex(), attempt: 1 };
+    const [delivery] = (await call(poll, undefined, device)).deliveries;
+    const { type, targetVersion, releaseDigest, trustEpoch } = delivery;
+    assert.deepEqual({ type, targetVersion, releaseDigest, trustEpoch }, payload);
+    assert.equal(delivery.eventId, eventId);
+    const claim = poll + '/' + delivery.eventId + '/claim';
+    const acks = poll + '/' + delivery.eventId + '/acks';
+    const lease = { claimId: randomHex(), attempt: delivery.attempt };
     const ack = { ...lease, outcome: 'failed' };
     await call(acks, ack, device, 409);
     await Promise.all([call(claim, lease, device), call(claim, lease, device)]);
@@ -99,8 +156,13 @@ for (const backend of ['SQLite', 'D1 adapter']) {
     await call(eventPath + '/retry', { revision: 2 }, admin);
     await call(eventPath + '/retry', { revision: 2 }, admin, 409);
     await call(claim, lease, device, 409);
-    const second = { claimId: randomHex(), attempt: 2 };
+    const [retry] = (await call(poll, undefined, device)).deliveries;
+    const second = { claimId: randomHex(), attempt: retry.attempt };
+    assert.equal(second.attempt, delivery.attempt + 1);
     await call(claim, second, device);
+    assert.deepEqual(await call(acks, ack, device), receipt);
+    const [current] = (await call(poll, undefined, device)).deliveries;
+    assert.deepEqual([current.attempt, current.state, current.claimId], [second.attempt, 'claimed', second.claimId]);
     await call(acks, { ...second, outcome: 'healthy' }, device);
     const state = await call(eventPath, undefined, admin);
     assert.equal(state.deliveries.find((d) => d.machine_id === machineId).state, 'healthy');
@@ -112,9 +174,29 @@ for (const backend of ['SQLite', 'D1 adapter']) {
     const other = randomHex();
     await call(events, { ...input, eventId: other }, admin);
     await call(poll + '/' + other + '/claim', lease, device);
-    await call(events + '/' + other + '/cancel', { revision: 1 }, admin);
+    // Commit cancellation immediately after the reader obtains its event row.
+    const read = db.get.bind(db);
+    let interleaved = false;
+    db.get = async (sql, params) => {
+      const row = await read(sql, params);
+      if (!interleaved && /FROM update_events(?: e)? WHERE (?:e\.)?event_id=/.test(sql)) {
+        interleaved = true;
+        await call(events + '/' + other + '/cancel', { revision: 1 }, admin);
+      }
+      return row;
+    };
+    const snapshot = await call(events + '/' + other, undefined, admin);
+    db.get = read;
+    assert.ok(interleaved);
+    assert.equal(snapshot.event.state, 'active');
+    assert.ok(snapshot.deliveries.every((d) => d.state !== 'cancelled'));
+    assert.ok(snapshot.audit.every((a) => a.action !== 'cancel'));
+    assert.equal((await call(events + '/' + other, undefined, admin)).event.state, 'cancelled');
     await call(poll + '/' + other + '/acks', ack, device, 409);
+    const outstanding = await call(challengePath, { ...profile, profileId: randomHex() }, memberAuth, 201);
+    const unconsumed = await call(proofPath, { challenge: outstanding.challenge }, device, 201);
     await call('/api/admin/machines/revoke', target, admin);
+    await call(associate, { proof: unconsumed.proof }, memberAuth, 403);
     await call(poll, undefined, device, 401);
     const renewal = await issue(2);
     const renewed = await call(enroll, { ...redeem(renewal), epoch: 2 }, {}, 201);
@@ -123,6 +205,11 @@ for (const backend of ['SQLite', 'D1 adapter']) {
     assert.equal(history.enrollments.length, 2);
     assert.ok(history.audit.some((row) => row.action === 'rotate'));
     assert.ok(history.enrollments.every((row) => !('credential_hash' in row)));
+    const source = app;
+    app = createApp({ db: secondDb, adminKey: 'test-key', nowFn: () => now });
+    await call(poll, undefined, bearer(renewed.credential), 401);
+    app = source;
+    await call(poll, undefined, bearer(renewed.credential));
     await call('/api/admin/machines/revoke', { machineId, epoch: 2 }, admin);
     await call(events, { ...input, eventId: randomHex() }, admin, 409);
 

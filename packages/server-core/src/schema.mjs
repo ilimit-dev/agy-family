@@ -229,36 +229,33 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 export async function ensureSchema(db) {
+  // Cold Worker requests share D1's query budget with the actual route. Only build
+  // missing objects; keep IF NOT EXISTS for concurrent initializers.
+  const existing = new Set((await db.all("SELECT name FROM sqlite_master WHERE type IN ('table','index')"))
+    .map((row) => row.name));
   for (const sql of SCHEMA_STATEMENTS) {
-    await db.run(sql);
+    const object = sql.match(/^CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/);
+    if (!object || !existing.has(object[1])) await db.run(sql);
   }
-  // Idempotent column migrations for existing SQLite / D1 databases.
-  try {
-    await db.run("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
-  } catch {
-    // Column already exists.
-  }
-  try {
-    await db.run('ALTER TABLE members ADD COLUMN quota_pct REAL');
-  } catch {
-    // Column already exists.
-  }
-  for (const colSql of [
-    'ALTER TABLE members ADD COLUMN expected_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN email_hint TEXT',
-    'ALTER TABLE members ADD COLUMN email_address TEXT',
-    'ALTER TABLE members ADD COLUMN last_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN last_account_status TEXT',
-    "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'",
-    'ALTER TABLE members ADD COLUMN lock_reason TEXT',
-    'ALTER TABLE members ADD COLUMN lock_until INTEGER',
-    'ALTER TABLE members ADD COLUMN locked_at INTEGER',
-    'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT',
-  ]) {
-    try {
-      await db.run(colSql);
-    } catch {
-      // Column already exists.
+
+  // Current CREATE statements already contain these columns. Older installs need
+  // only the missing ALTERs, including when two Worker isolates migrate together.
+  const legacyColumns = {
+    members: ["role TEXT NOT NULL DEFAULT 'member'", 'quota_pct REAL', 'expected_email_hash TEXT',
+      'email_hint TEXT', 'email_address TEXT', 'last_email_hash TEXT', 'last_account_status TEXT',
+      "lock_mode TEXT NOT NULL DEFAULT 'auto'", 'lock_reason TEXT', 'lock_until INTEGER', 'locked_at INTEGER'],
+    device_odometers: ['session_watermarks_json TEXT'],
+  };
+  for (const [table, definitions] of Object.entries(legacyColumns)) {
+    if (!existing.has(table)) continue;
+    const columns = new Set((await db.all(`PRAGMA table_info(${table})`)).map((row) => row.name));
+    for (const definition of definitions) {
+      if (columns.has(definition.split(' ')[0])) continue;
+      try {
+        await db.run(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+      } catch (err) {
+        if (!/duplicate column name/i.test(err.message)) throw err;
+      }
     }
   }
 }
