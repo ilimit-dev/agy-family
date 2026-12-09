@@ -1,11 +1,11 @@
-import { verifyTestBundle } from './verify-test-bundle.mjs';
+import { readTestBundle, verifyTestBundle } from './verify-test-bundle.mjs';
 
 // Build one test-channel handoff. The workflow and local end-to-end test invoke this entry point.
 import { execFileSync } from 'node:child_process';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonical, digest, MAX_ARTIFACT_BYTES } from '../packages/cli/src/trusted-release.mjs';
+import { canonical, digest, MAX_ARTIFACT_BYTES, TestReleaseVerifier } from '../packages/cli/src/trusted-release.mjs';
 
 const output = process.argv[2];
 const repository = 'https://github.com/ilimit-dev/agy-family';
@@ -25,28 +25,44 @@ function envelope(kind, body, key) {
 
 // Provision these public pins independently in a clean checkout before packing.
 const pins = JSON.parse(readFileSync('packages/cli/src/test-release-pins.json'));
-const trust = JSON.parse(process.env.AGY_TEST_TRUST);
+const channel = JSON.parse(readFileSync(process.argv[3]));
+const trust = channel.current;
+const prior = process.argv[4] && readTestBundle(process.argv[4]);
 const online = signingKey(process.env.AGY_TEST_SIGNER_PKCS8, trust.body.key);
-const builder = signingKey(process.env.AGY_TEST_BUILDER_PKCS8, pins.builder);
+const builder = !prior && signingKey(process.env.AGY_TEST_BUILDER_PKCS8, pins.builder);
 delete process.env.AGY_TEST_SIGNER_PKCS8;
 delete process.env.AGY_TEST_BUILDER_PKCS8;
 
 // npm runs once; all later publication steps consume artifact.tgz.
 mkdirSync(output);
-const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', output]));
 const file = join(output, 'artifact.tgz');
-renameSync(join(output, pack.filename), file);
+if (prior) {
+  // Authenticate the original exact bytes and provenance, even after expiry, only for re-signing.
+  TestReleaseVerifier.checkArchive(prior.channel, prior);
+  writeFileSync(file, prior.artifact);
+} else {
+  const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', output]));
+  renameSync(join(output, pack.filename), file);
+}
 if (statSync(file).size > MAX_ARTIFACT_BYTES) throw new Error('artifact too large');
 const pkg = JSON.parse(execFileSync('tar', ['-xOzf', file, 'package/package.json']));
+if (pkg.version !== JSON.parse(readFileSync('package.json')).version) throw new Error('version mismatch on retry');
 const bytes = readFileSync(file);
 const now = Date.now();
 const {trustEpoch, expiresAt} = trust.body;
-const provenance = envelope('build', {schemaVersion:1, repository, packageName:pkg.name, version:pkg.version,
+const provenance = prior ? prior.provenance : envelope('build', {schemaVersion:1, repository, packageName:pkg.name, version:pkg.version,
   engines:pkg.engines.node, tarballSha256:digest(bytes)}, builder);
+if (prior && prior.channel.current.body.keyVersion === trust.body.keyVersion && now <= prior.manifest.body.sequence) {
+  throw new Error('release sequence rollback on retry');
+}
 const manifest = envelope('manifest', {...provenance.body, length:bytes.length, publishedAt:now, expiresAt,
   keyId:digest(der(online)), sequence:now, trustEpoch}, online);
 const event = {type:'client.update', targetVersion:pkg.version, releaseDigest:digest(canonical(manifest.body)), trustEpoch};
 
-writeFileSync(join(output, 'release.json'), JSON.stringify({trust, manifest, provenance}));
+writeFileSync(join(output, 'release.json'), JSON.stringify({channel, manifest, provenance}));
 writeFileSync(join(output, 'event.json'), JSON.stringify(event));
-verifyTestBundle(output);
+verifyTestBundle(output, prior?.channel);
+// Publish immutable names so re-signing an existing version never replaces a client's metadata.
+for (const name of ['release', 'event']) {
+  copyFileSync(join(output, name + '.json'), join(output, name + '-' + event.releaseDigest.slice(7) + '.json'));
+}

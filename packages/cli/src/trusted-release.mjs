@@ -21,7 +21,7 @@ function fields(record, names) {
 // Fixed ASCII field names sort by code unit. No floats, arrays or nested signed data.
 export function canonical(record) {
   const keys = Object.keys(record).sort();
-  check(keys.every(k => typeof record[k] === 'string' || positive(record[k])), 'invalid scalar');
+  check(keys.every(k => typeof record[k] === 'string' || positive(record[k]) || (k === 'key' && record[k] === null)), 'invalid scalar');
   return Buffer.from(JSON.stringify(Object.fromEntries(keys.map(k => [k, record[k]]))));
 }
 export const digest = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -53,11 +53,25 @@ function compatible(version, range) {
 // Production provisioning and OS access controls belong to the machine updater.
 export class TestReleaseVerifier {
   #db;
+  #clock = () => Date.now();
+
+  // A publisher can authenticate an old handoff at issue time, never authorize installation with it.
+  static checkArchive(channel, release) {
+    const issued = release.manifest.body.publishedAt;
+    check(positive(issued) && issued <= Date.now(), 'invalid historical release time');
+    const verifier = TestReleaseVerifier.bootstrapTestChannel(':memory:');
+    try {
+      verifier.#clock = () => issued;
+      verifier.refreshChannel(channel);
+      verifier.verifyRelease(release);
+    } finally { verifier.close(); }
+  }
+
 
   // Only the trusted baseline's adjacent pin file can initialize the test channel.
   static bootstrapTestChannel(path) {
     const bootstrap = JSON.parse(readFileSync(new URL('./test-release-pins.json', import.meta.url)));
-    fields(bootstrap, 'root builder');
+    fields(bootstrap, 'root rootVersion builder');
     return new TestReleaseVerifier(path, {bootstrap});
   }
 
@@ -65,12 +79,13 @@ export class TestReleaseVerifier {
     this.#db = new DatabaseSync(path, {timeout: 5000, readOnly: false});
     try {
       if (bootstrap) {
+        check(positive(bootstrap.rootVersion), 'invalid baseline generation');
         publicKey(bootstrap.root);
         publicKey(bootstrap.builder);
         check(bootstrap.root !== bootstrap.builder, 'roles must be distinct');
         this.#db.exec('BEGIN IMMEDIATE; CREATE TABLE trust_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL); CREATE TABLE retired (key TEXT PRIMARY KEY)');
         this.#db.prepare('INSERT INTO trust_state VALUES (1,?)').run(JSON.stringify({
-          root: bootstrap.root, builder: bootstrap.builder, rootVersion: 1, trustEpoch: 0, keyVersion: 0, sequence: 0,
+          root: bootstrap.root, builder: bootstrap.builder, rootVersion: bootstrap.rootVersion, trustEpoch: 0, keyVersion: 0, sequence: 0,
         }));
         this.#db.exec('COMMIT');
       }
@@ -83,7 +98,7 @@ export class TestReleaseVerifier {
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       const state = JSON.parse(this.#db.prepare('SELECT value FROM trust_state WHERE id=1').get().value);
-      const result = action(state, Date.now());
+      const result = action(state, this.#clock());
       this.#db.prepare('UPDATE trust_state SET value=? WHERE id=1').run(JSON.stringify(state));
       this.#db.exec('COMMIT');
       return result;
@@ -91,32 +106,62 @@ export class TestReleaseVerifier {
   }
 
   // Commit revocation even if the subsequent manifest or download is rejected.
-  refresh({body: t, signature, previousSignature}) {
-    this.#update((s, now) => {
-      fields(t, 'schemaVersion trustEpoch issuedAt expiresAt rootVersion root keyVersion key');
-      check(t.schemaVersion === 1 && [t.trustEpoch,t.rootVersion,t.keyVersion].every(positive), 'invalid trust counters');
-      fresh(t.issuedAt, t.expiresAt, now, day);
-      check(t.trustEpoch >= s.trustEpoch && t.rootVersion >= s.rootVersion && t.keyVersion >= s.keyVersion, 'trust rollback');
-      const id = digest(canonical(t));
-      if (t.trustEpoch === s.trustEpoch) check(id === s.trustDigest, 'trust epoch conflict');
-      // Root transitions require both old and new signatures over the identical document.
-      if (t.root !== s.root) {
-        check(t.rootVersion === s.rootVersion + 1, 'root generation');
-        signed('trust', t, previousSignature, s.root);
-      } else check(t.rootVersion === s.rootVersion, 'root generation');
-      signed('trust', t, signature, t.root);
-      if (t.key) publicKey(t.key);
-      check(typeof t.key === 'string' && ![t.root,s.builder].includes(t.key) && t.root !== s.builder, 'invalid signer role');
-      if (s.keyVersion && t.key !== s.key) check(t.keyVersion > s.keyVersion, 'key generation');
-      if (t.key && t.key === s.key) check(t.keyVersion === s.keyVersion, 'key generation');
-      // Root-signed generations fence sequence numbers. Replaying this trust cannot reset twice.
-      if (t.keyVersion > s.keyVersion) Object.assign(s, {sequence: 0, releaseDigest: null});
-      for (const old of [s.root !== t.root && s.root, s.key !== t.key && s.key]) {
-        if (old) this.#db.prepare('INSERT INTO retired VALUES (?)').run(old);
-      }
-      for (const key of [t.root,t.key]) check(!this.#db.prepare('SELECT key FROM retired WHERE key=?').get(key), 'retired key');
-      Object.assign(s, t, {trustDigest: id});
+  refresh(trust) {
+    return this.refreshChannel({rotations: [], current: trust});
+  }
+
+  // Replay missing dual-signed transitions atomically. A stale terminal never becomes live.
+  refreshChannel(channel, previous) {
+    return this.#update((state, now) => {
+      const apply = ({rotations, current}, historical) => {
+        check(Array.isArray(rotations), 'invalid root history');
+        let last = 0;
+        for (const transition of rotations) {
+          const generation = transition.body.rootVersion;
+          check(positive(generation) && generation > last && generation <= current.body.rootVersion, 'root history order');
+          last = generation;
+          if (generation < state.rootVersion) continue;
+          if (generation === state.rootVersion) {
+            check(transition.body.root === state.root, 'root history conflict');
+            continue;
+          }
+          check(transition.body.root !== state.root, 'root history transition');
+          this.#applyTrust(state, transition, now, true);
+        }
+        this.#applyTrust(state, current, now, historical);
+      };
+      if (previous) apply(previous, true);
+      apply(channel, false);
+      return state.key !== null;
     });
+  }
+
+  #applyTrust(s, {body: t, signature, previousSignature}, now, historical) {
+    fields(t, 'schemaVersion trustEpoch issuedAt expiresAt rootVersion root keyVersion key');
+    check(t.schemaVersion === 1 && [t.trustEpoch,t.rootVersion,t.keyVersion].every(positive), 'invalid trust counters');
+    // Historical certificates prove delegation only inside a transaction ending in fresh trust.
+    check(t.issuedAt <= now, 'future trust');
+    fresh(t.issuedAt, t.expiresAt, historical ? t.issuedAt : now, day);
+    check(t.trustEpoch >= s.trustEpoch && t.rootVersion >= s.rootVersion && t.keyVersion >= s.keyVersion, 'trust rollback');
+    const id = digest(canonical(t));
+    if (t.trustEpoch === s.trustEpoch) check(id === s.trustDigest, 'trust epoch conflict');
+    // Root transitions require both old and new signatures over the identical document.
+    if (t.root !== s.root) {
+      check(t.rootVersion === s.rootVersion + 1, 'root generation');
+      signed('trust', t, previousSignature, s.root);
+    } else check(t.rootVersion === s.rootVersion, 'root generation');
+    signed('trust', t, signature, t.root);
+    if (t.key !== null) publicKey(t.key);
+    check(![t.root,s.builder].includes(t.key) && t.root !== s.builder, 'invalid signer role');
+    if (s.keyVersion && t.key !== s.key) check(t.keyVersion > s.keyVersion, 'key generation');
+    if (t.key && t.key === s.key) check(t.keyVersion === s.keyVersion, 'key generation');
+    // Root-signed generations fence sequence numbers. Replaying this trust cannot reset twice.
+    if (t.keyVersion > s.keyVersion) Object.assign(s, {sequence: 0, releaseDigest: null});
+    for (const old of [s.root !== t.root && s.root, s.key !== t.key && s.key]) {
+      if (old) this.#db.prepare('INSERT INTO retired VALUES (?)').run(old);
+    }
+    for (const key of [t.root,t.key].filter(Boolean)) check(!this.#db.prepare('SELECT key FROM retired WHERE key=?').get(key), 'retired key');
+    Object.assign(s, t, {trustDigest: id});
   }
 
   // Supply the exact downloaded bytes; success authorizes only this returned copy.
@@ -155,7 +200,7 @@ export class TestReleaseVerifier {
 
 // Limit both declared and decoded bytes. Breaking stream iteration cancels the response.
 async function download(url, limit) {
-  const response = await fetch(url);
+  const response = await fetch(url, {cache:'no-store'});
   const length = response.headers.get('content-length');
   if (!response.ok || (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))) {
     await response.body?.cancel();
@@ -171,11 +216,17 @@ async function download(url, limit) {
   return bytes.subarray(0, total);
 }
 
-// base is a trusted catalog location, independent of the control event.
-export async function downloadTestRelease(verifier, base, event) {
-  const metadata = JSON.parse(await download(new URL('release.json', base), 64 * 1024));
-  const {trust, manifest, provenance} = metadata;
-  verifier.refresh(trust);
+// Poll this independent, fixed channel even when the control plane has no release event.
+const forkTrustUrl = 'https://raw.githubusercontent.com/ilimit-dev/agy-family/test-channel-trust/trust.json';
+export async function refreshTestTrust(verifier, trustUrl = forkTrustUrl) {
+  return verifier.refreshChannel(JSON.parse(await download(trustUrl, 64 * 1024)));
+}
+
+export async function downloadTestRelease(verifier, base, event, trustUrl = forkTrustUrl) {
+  check(await refreshTestTrust(verifier, trustUrl), 'signing revoked');
+  check(typeof event.releaseDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(event.releaseDigest), 'invalid event digest');
+  const name = 'release-' + event.releaseDigest.slice(7) + '.json';
+  const {manifest, provenance} = JSON.parse(await download(new URL(name, base), 64 * 1024));
   const length = manifest.body.length;
   check(positive(length) && length <= MAX_ARTIFACT_BYTES, 'artifact too large or invalid length');
   const artifact = await download(new URL('artifact.tgz', base), length);

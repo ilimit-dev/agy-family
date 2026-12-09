@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -79,7 +80,7 @@ test('persist rotation and emergency revocation independently of artifact verifi
   assert.throws(() => refresh({trustEpoch:3,keyVersion:3,key:f.online.pub}), /generation/);
   const rolledRoot = {...body, trustEpoch:3, rootVersion:3, root:f.root.pub};
   assert.throws(() => reopened.refresh({...envelope(f.root,'trust',rolledRoot),previousSignature:nextRoot.sign('trust',rolledRoot)}), /retired/);
-  refresh({trustEpoch:3,keyVersion:3,key:''});
+  refresh({trustEpoch:3,keyVersion:3,key:null});
   assert.throws(() => f.v.verifyRelease(valid), /revoked/);
   assert.throws(() => refresh({trustEpoch:4,keyVersion:4}), /retired/);
   refresh({trustEpoch:4,keyVersion:4,key:authority().pub});
@@ -103,7 +104,7 @@ test('offline root recovers exhausted sequence only by advancing the signing gen
   const renewal = {...f.trust.body, trustEpoch: 2};
   f.v.refresh(envelope(f.root, 'trust', renewal));
   assert.throws(() => f.v.verifyRelease(manifest(f, {trustEpoch: 2})), /release rollback/);
-  f.v.refresh(envelope(f.root, 'trust', {...renewal, key:'', trustEpoch:3, keyVersion:2}));
+  f.v.refresh(envelope(f.root, 'trust', {...renewal, key:null, trustEpoch:3, keyVersion:2}));
   f.online = authority();
   const recovery = {...renewal, key:f.online.pub, trustEpoch:4, keyVersion:3};
   f.v.refresh(envelope(f.root, 'trust', recovery));
@@ -115,7 +116,7 @@ test('offline root recovers exhausted sequence only by advancing the signing gen
 
 test('paused client accepts a later pause across missed signer generations and a root transition', t => {
   const f = context(t);
-  const paused = {...f.trust.body, key:'', keyVersion:2, trustEpoch:2};
+  const paused = {...f.trust.body, key:null, keyVersion:2, trustEpoch:2};
   f.v.refresh(envelope(f.root,'trust',paused));
   const later = {...paused, keyVersion:4, trustEpoch:4};
   f.v.refresh(envelope(f.root,'trust',later));
@@ -135,6 +136,9 @@ test('fixed Python cryptography Ed25519 vectors verify only under their original
   const artifact = Buffer.from(f.artifact,'base64');
   assert.deepEqual(v.verifyRelease({...f, artifact}), artifact);
   assert.throws(() => v.verifyRelease({...f, artifact, manifest:{...f.manifest, signature:f.invalidSignature}}), /manifest signature/);
+  assert.throws(() => v.refresh(f.invalidEmptyKey));
+  assert.equal(v.refresh(f.paused),false);
+  assert.throws(() => v.verifyRelease({...f, artifact}), /revoked/);
 });
 
 test('real release publisher hands off the exact tarball to a separately pinned client', async t => {
@@ -148,7 +152,7 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   }
   // Stage the actual pack inputs in isolation so tests never modify the active checkout.
   const files = JSON.parse(readFileSync(join(cwd,'package.json'))).files;
-  for (const file of [...files,'package.json','scripts/build-test-release.mjs','scripts/verify-test-bundle.mjs']) copy(join(cwd,file), join(project,file));
+  for (const file of [...files,'package.json','scripts/build-test-release.mjs','scripts/verify-test-bundle.mjs','scripts/publish-test-trust.mjs']) copy(join(cwd,file), join(project,file));
   const root = authority();
   const makeKey = () => {
     const {publicKey, privateKey} = generateKeyPairSync('ed25519');
@@ -157,7 +161,7 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   };
   const builder = makeKey(), signer = makeKey();
   const pinsFile = 'packages/cli/src/test-release-pins.json';
-  writeFileSync(join(project,pinsFile), JSON.stringify({root:root.pub, builder:builder.pin}));
+  writeFileSync(join(project,pinsFile), JSON.stringify({root:root.pub, rootVersion:1, builder:builder.pin}));
   // Provision the client's trusted baseline BEFORE publishing. No verifier inputs come from its serving directory.
   const verifierFile = 'packages/cli/src/trusted-release.mjs';
   for (const file of [pinsFile, verifierFile,'packages/core/src/release-version.mjs']) copy(join(project,file), join(baseline,file));
@@ -167,19 +171,92 @@ test('real release publisher hands off the exact tarball to a separately pinned 
   const now = Date.now();
   const trust = envelope(root, 'trust', {schemaVersion:1, issuedAt:now, expiresAt:now+3600000, trustEpoch:1,
     root:root.pub, rootVersion:1, key:signer.pin, keyVersion:1});
-  execFileSync(process.execPath,['scripts/build-test-release.mjs', bundle], {cwd:project, env:{...process.env,
-    GITHUB_REPOSITORY:'ilimit-dev/agy-family', AGY_TEST_TRUST:JSON.stringify(trust),
-    AGY_TEST_SIGNER_PKCS8:signer.secret, AGY_TEST_BUILDER_PKCS8:builder.secret}});
+  const trustPath = join(dir,'trust.json');
+  const priorPath = join(dir,'previous.json');
+  const rotations = [];
+  const publishTrust = (current, previous, clock = now) => {
+    const args = ['scripts/publish-test-trust.mjs', trustPath];
+    if (previous) {
+      copy(trustPath,priorPath);
+      args.push(priorPath);
+    }
+    // The publisher needs only public pins and offline-signed documents.
+    execFileSync(process.execPath, ['--import', clockModule(clock), ...args], {cwd:project, env:{
+      PATH:process.env.PATH, AGY_TEST_TRUST_CHANNEL: JSON.stringify({rotations, current}),
+    }});
+  };
+  const clockModule = time => 'data:text/javascript,Date.now%3D()%3D%3E' + time;
+  const build = (output, clock, prior) => execFileSync(process.execPath,
+    ['--import',clockModule(clock),'scripts/build-test-release.mjs',output,trustPath,...(prior ? [prior] : [])],
+    {cwd:project, env:{...process.env, GITHUB_REPOSITORY:'ilimit-dev/agy-family',
+      AGY_TEST_SIGNER_PKCS8:signer.secret, AGY_TEST_BUILDER_PKCS8:prior ? '' : builder.secret}});
+  publishTrust(trust);
+  build(bundle, now);
   const expected = readFileSync(join(bundle,'artifact.tgz'));
   const event = JSON.parse(readFileSync(join(bundle,'event.json')));
-  const server = createServer((req,res) => {
-    if (['/release.json','/artifact.tgz'].includes(req.url)) return res.end(readFileSync(join(bundle,req.url)));
+  let served = bundle, artifactRequests = 0, puts = 0;
+  const server = createServer(async (req,res) => {
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const upload = JSON.parse(Buffer.concat(chunks));
+      const attachment = Object.values(upload._attachments)[0];
+      assert.deepEqual(Buffer.from(attachment.data,'base64'), expected);
+      res.writeHead(++puts === 1 ? 500 : 201, {'content-type':'application/json'}).end('{}');
+      return;
+    }
+    if (req.url === '/trust.json') return res.end(readFileSync(trustPath));
+    if (req.url === '/artifact.tgz') artifactRequests++;
+    if (req.url === '/artifact.tgz' || /^\/release-[a-f0-9]{64}\.json$/.test(req.url)) {
+      return res.end(readFileSync(join(served,req.url)));
+    }
     res.writeHead(404).end();
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  assert.deepEqual(await client.downloadTestRelease(verifier, 'http://127.0.0.1:' + server.address().port, event), expected);
+  const address = '127.0.0.1:' + server.address().port;
+  const base = 'http://' + address + '/';
+  const verify = ev => client.downloadTestRelease(verifier, base, ev, base + 'trust.json');
+  assert.deepEqual(await verify(event), expected);
+  const npmrc = join(dir,'.npmrc');
+  writeFileSync(npmrc, '//' + address + '/:_authToken=local-fixture\n');
+  const publishNpm = output => promisify(execFile)('npm',['publish',join(output,'artifact.tgz'),'--registry',base,
+    '--userconfig',npmrc,'--fetch-retries=0','--ignore-scripts','--provenance=false'],{cwd:project});
+  await assert.rejects(publishNpm(bundle), /500/);
+
+  // An expired first release is authenticated only as evidence for the same-version retry.
+  const later = trust.body.expiresAt + 1;
+  t.mock.method(Date,'now',() => later);
+  await assert.rejects(verify(event), /stale/);
+  const nextRoot = authority();
+  const step = envelope(nextRoot,'trust',{...trust.body,root:nextRoot.pub,rootVersion:2,trustEpoch:2});
+  step.previousSignature = root.sign('trust',step.body);
+  rotations.push(step);
+  const renewal = envelope(nextRoot,'trust',{...step.body,issuedAt:later,expiresAt:later+3600000,trustEpoch:3});
+  publishTrust(renewal,true,later);
+  const retry = join(dir,'retry');
+  build(retry,later,bundle);
+  const renewedEvent = JSON.parse(readFileSync(join(retry,'event.json')));
+  assert.equal(renewedEvent.targetVersion,event.targetVersion);
+  assert.notEqual(renewedEvent.releaseDigest,event.releaseDigest);
+  assert.deepEqual(readFileSync(join(retry,'artifact.tgz')),expected);
+  served = retry;
+  assert.deepEqual(await verify(renewedEvent),expected);
+  await publishNpm(retry);
+  assert.equal(puts,2);
+
+  const thirdRoot = authority();
+  const paused = envelope(thirdRoot,'trust',{...renewal.body,root:thirdRoot.pub,rootVersion:3,key:null,keyVersion:2,trustEpoch:4});
+  paused.previousSignature = nextRoot.sign('trust',paused.body);
+  rotations.push(paused);
+  publishTrust(paused,true,later);
+  const count = artifactRequests;
+  await assert.rejects(verify(renewedEvent), /revoked/);
+  assert.equal(artifactRequests,count);
+  assert.equal(await client.refreshTestTrust(verifier,base + 'trust.json'),false);
+  assert.throws(() => verifier.refresh(renewal), /rollback/);
+
 });
 
 test('download caps declared lengths before reading, and cancels chunked overflow', async t => {
@@ -187,7 +264,8 @@ test('download caps declared lengths before reading, and cancels chunked overflo
   let length = MAX_ARTIFACT_BYTES + 1, requests = 0, cancelled = false;
   let header;
   t.mock.method(globalThis, 'fetch', async url => {
-    if (url.pathname === '/release.json') return Response.json({trust:f.trust, provenance:f.release.provenance,
+    if (String(url).endsWith('/trust.json')) return Response.json({rotations:[],current:f.trust});
+    if (url.pathname?.startsWith('/release-')) return Response.json({trust:f.trust, provenance:f.release.provenance,
       manifest:manifest(f,{length}).manifest});
     requests++;
     const body = new ReadableStream({
@@ -207,4 +285,31 @@ test('download caps declared lengths before reading, and cancels chunked overflo
   header = {};
   await assert.rejects(run(), /size limit/);
   assert.equal(cancelled,true);
+});
+
+test('fresh and replacement baselines follow repeated rotations through expired dual-signed history', t => {
+  const f = context(t), second = authority(), third = authority();
+  const rotate = (oldRoot,newRoot,body) => ({
+    ...envelope(newRoot,'trust',body), previousSignature:oldRoot.sign('trust',body),
+  });
+  const step2 = rotate(f.root,second,{...f.trust.body,root:second.pub,rootVersion:2,trustEpoch:2});
+  f.v.refreshChannel({rotations:[step2],current:step2});
+  const later = step2.body.expiresAt + 1;
+  t.mock.method(Date,'now',() => later);
+  const renewal = envelope(second,'trust',{...step2.body, trustEpoch:3, issuedAt:later,expiresAt:later+3600000});
+  const fresh = new TestReleaseVerifier(':memory:', {bootstrap:f.bootstrap});
+  const replacement = new TestReleaseVerifier(':memory:', {bootstrap:{...f.bootstrap,root:second.pub,rootVersion:2}});
+  t.after(() => { fresh.close(); replacement.close(); });
+  const invalid = {...step2,previousSignature:step2.signature};
+  assert.throws(() => fresh.refreshChannel({rotations:[invalid],current:renewal}), /signature/);
+  assert.throws(() => fresh.refreshChannel({rotations:[],current:renewal}));
+  fresh.refreshChannel({rotations:[step2],current:renewal});
+  replacement.refreshChannel({rotations:[],current:renewal});
+  const step3 = rotate(second,third,{...renewal.body,root:third.pub,rootVersion:3,trustEpoch:4});
+  const current = envelope(third,'trust',{...step3.body,trustEpoch:5});
+  for (const verifier of [fresh,replacement,f.v]) {
+    verifier.refreshChannel({rotations:[step2,step3],current});
+    assert.throws(() => verifier.refreshChannel({rotations:[step2],current:renewal}), /rollback/);
+    assert.throws(() => verifier.refreshChannel({rotations:[step3,step2],current}), /order/);
+  }
 });

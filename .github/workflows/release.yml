@@ -29,46 +29,37 @@ jobs:
       - name: Build and verify the test-channel release bundle
         env:
           AGY_TEST_PINS: ${{ vars.AGY_TEST_PINS }}
-          AGY_TEST_TRUST: ${{ vars.AGY_TEST_TRUST }}
+          GH_TOKEN: ${{ github.token }}
           AGY_TEST_SIGNER_PKCS8: ${{ secrets.AGY_TEST_SIGNER_PKCS8 }}
           AGY_TEST_BUILDER_PKCS8: ${{ secrets.AGY_TEST_BUILDER_PKCS8 }}
         run: |
           printf '%s' "$AGY_TEST_PINS" > packages/cli/src/test-release-pins.json
-          node scripts/build-test-release.mjs "$RUNNER_TEMP/test-release"
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/trust.json?ref=test-channel-trust" > "$RUNNER_TEMP/trust.json"
           VER=$(node -p "require('./package.json').version")
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            TAG="v${VER}"
-          fi
-          if [ "$TAG" != "v$VER" ]; then
+          TAG="v$VER"
+          if [[ "$GITHUB_REF_TYPE" = tag && "$GITHUB_REF_NAME" != "$TAG" ]]; then
             echo "Tag and package version differ" >&2
             exit 1
           fi
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" "$RUNNER_TEMP/test-release/"{artifact.tgz,release.json,event.json} \
-              --target "$GITHUB_SHA" \
-              --title "agy-family ${TAG}" \
-              --generate-notes
-          else
-            # Preserve published assets. Pass the original files through verification on retry.
+          prior=()
+          if gh release view "$TAG" >/dev/null 2>&1; then
             gh release view "$TAG" --json assets | jq -e '
               [.assets[] | select(.name == "artifact.tgz" and .size <= 16777216
                 or .name == "release.json" and .size <= 65536
                 or .name == "event.json" and .size <= 1024)] | length == 3'
             gh release download "$TAG" --dir "$RUNNER_TEMP/published" \
               -p artifact.tgz -p release.json -p event.json
-            cmp "$RUNNER_TEMP/test-release/artifact.tgz" "$RUNNER_TEMP/published/artifact.tgz"
-            cmp <(jq -cS '.trust.body' "$RUNNER_TEMP/test-release/release.json") \
-                <(jq -cS '.trust.body' "$RUNNER_TEMP/published/release.json")
-            node scripts/verify-test-bundle.mjs "$RUNNER_TEMP/published"
-            echo "AGY_RELEASE_DIR=$RUNNER_TEMP/published" >> "$GITHUB_ENV"
+            prior=("$RUNNER_TEMP/published")
           fi
+          bundle="$RUNNER_TEMP/test-release"
+          node scripts/build-test-release.mjs "$bundle" "$RUNNER_TEMP/trust.json" "${prior[@]}"
+          if (( ${#prior[@]} )); then
+            gh release upload "$TAG" "$bundle"/{release-,event-}*.json
+          else
+            gh release create "$TAG" "$bundle"/* --target "$GITHUB_SHA" --title "agy-family ${TAG}" --generate-notes
+          fi
+          echo "Control event: $(basename "$bundle"/event-*.json)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish CLI package to npm (supports OIDC Trusted Publishing or NPM_TOKEN)
         env:
@@ -79,10 +70,10 @@ jobs:
             npm install -g npm@latest
             npm --version
             unset NODE_AUTH_TOKEN
-            npm publish "${AGY_RELEASE_DIR:-$RUNNER_TEMP/test-release}/artifact.tgz" --provenance --access public
+            npm publish "$RUNNER_TEMP/test-release/artifact.tgz" --provenance --access public
           elif [ -n "$NODE_AUTH_TOKEN" ]; then
             echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
-            npm publish "${AGY_RELEASE_DIR:-$RUNNER_TEMP/test-release}/artifact.tgz" --provenance --access public
+            npm publish "$RUNNER_TEMP/test-release/artifact.tgz" --provenance --access public
             rm -f .npmrc
           else
             echo "Neither NPM_OIDC_PUBLISH=true nor NPM_TOKEN is configured; skipping npm publish."

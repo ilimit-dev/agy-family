@@ -30,6 +30,6 @@ export function testRelease(bytes, pkg, repository = 'https://github.com/ilimit-
     keyId: digest(Buffer.from(online.pub, 'base64')), sequence: 1, trustEpoch: 1,
   });
   const event = {type: 'client.update', targetVersion: pkg.version, releaseDigest: digest(canonical(manifest.body)), trustEpoch: 1};
-  return {root, online, builder, trust, bootstrap: {root: root.pub, builder: builder.pub},
+  return {root, online, builder, trust, bootstrap: {root: root.pub, rootVersion: 1, builder: builder.pub},
     release: {artifact: bytes, event, manifest, provenance}};
 }

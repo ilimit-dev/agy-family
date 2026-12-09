@@ -2,8 +2,9 @@
   "now": 1760000000000,
   "artifact": "Zml4ZWQgcmVsZWFzZSB2MQ==",
   "pins": {
-    "root": "MCowBQYDK2VwAyEAS/g4bBi6fmO8rqyJsBbx1r6XfmVlLA1RW/7/Bb633Io=",
-    "builder": "MCowBQYDK2VwAyEAVtuky2MUeY0s9Opm72YLqggA8KIXgQPOK952+4a3DjA="
+    "rootVersion": 1,
+    "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+    "builder": "MCowBQYDK2VwAyEAq2rrU/cmJdzUJOLpBVluwgRRUsO+HSWUx3veKCGWGks="
   },
   "trust": {
     "body": {
@@ -12,11 +13,11 @@
       "issuedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "rootVersion": 1,
-      "root": "MCowBQYDK2VwAyEAS/g4bBi6fmO8rqyJsBbx1r6XfmVlLA1RW/7/Bb633Io=",
+      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
       "keyVersion": 7,
-      "key": "MCowBQYDK2VwAyEAh8DeUXhD+uGdLZDijFcOZRf72RKkcYm2TOOAB3de9LE="
+      "key": "MCowBQYDK2VwAyEAW9l0PnqXCvEgNlljwm96ofBh+odDFwtZlUlMeZrgLzE="
     },
-    "signature": "safqI+PwrZrN+RmwrbBJ4Mr42pWXNpfCrJh2MfaWL9xsoA8PfiThIcJprsy/Ps3ZtwKd4LfQFfTViXzKIAtIAw=="
+    "signature": "6V/I3OcTMW2lNsB4+4yv/Hndv2hb5N/28wmg6wmE2wVmdwASQs4GEmY7PDi2j5jBJ8WDbxX2Hkx/zs+DP400Bw=="
   },
   "manifest": {
     "body": {
@@ -30,10 +31,10 @@
       "publishedAt": 1760000000000,
       "expiresAt": 1760003600000,
       "sequence": 2,
-      "keyId": "sha256:a262782ba53849a17a5ffa95ed2215ac5cc9eb9f8cc792f0d58e3a201711d874",
+      "keyId": "sha256:290bea68d2bdeda6903a850b2107feb4675b7bc88ec96a7ff7d1e628a62f1ff8",
       "trustEpoch": 13
     },
-    "signature": "oPc6D+RW5PKi6oG4++pI9AB8uHEHsB515LsWS0ZcMIVG3QI4QDpy7XErtCNk5YZ8V3G/v3UGoslNIAI0hNv3AQ=="
+    "signature": "lcmoN+XMmzsuak+cmmUkxhCueKQ1hx45yAkZKxwE6ZkElXdPoX/YuHt2QMAdR3zw6i1BvO+4hFKOcBW91xphBw=="
   },
   "provenance": {
     "body": {
@@ -44,13 +45,39 @@
       "engines": ">=22.13.0",
       "tarballSha256": "sha256:521a0ef3ecc96d76065d8acdaec6bddd9478264544c7296184dedaa51781688f"
     },
-    "signature": "O+pkCq53jV/tqGYuVelaxnd8vFQ5HCY9nfMuN2BycCMm528IsMDxUvW4A8+XH17Bnhdi+eXL7oma9jWE2KFhBQ=="
+    "signature": "noUmMTZiOB71DtS7u6BNLTYuTcN9bmGHMjOvl6g9oyj29qs2p16DEfvpYfWOwYYsXNbQMIi8Yzl9a7zh0+S+CA=="
   },
   "event": {
     "type": "client.update",
     "targetVersion": "1.2.3",
-    "releaseDigest": "sha256:23738682e377cdeae9009fa9e0843dbb18e266fc4f6c2f0b4924a9f65ccf68fe",
+    "releaseDigest": "sha256:534eae1094f21fd53a947878974a481e5c1d061f4527f37ec95620f2d5673348",
     "trustEpoch": 13
   },
-  "invalidSignature": "5rwijVGR7LQpgxIR8MdFB/wkNl1Z2wTJ+ayyrqDY4EvdEi8wagCOn/adujL3bpKm6+0u97gwlTFmzYdK8jvQBw=="
+  "invalidSignature": "026pmWyJRdJtKPjMJALL3X7XhP+X9vVmyavDR4uTolYvQEN3R69vZ2HjUwa986jxS1v2QjzPaDn4TZulklPBBA==",
+  "paused": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 14,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+      "keyVersion": 8,
+      "key": null
+    },
+    "signature": "mwG+QtMW4fyv+5z5Dp9RBCT1zCzrdrY58WaMM/jAsSI3FDK9Y0QJRfizwHYTI5KR8JggoNR6Kq7qrb5n9tTcBg=="
+  },
+  "invalidEmptyKey": {
+    "body": {
+      "schemaVersion": 1,
+      "trustEpoch": 14,
+      "issuedAt": 1760000000000,
+      "expiresAt": 1760003600000,
+      "rootVersion": 1,
+      "root": "MCowBQYDK2VwAyEAIX0GB+rvDtxhKGs0QZLoRYyB8CBozlRwtWHVyMb9MC8=",
+      "keyVersion": 8,
+      "key": ""
+    },
+    "signature": "tVK3Qae45zJ/8hN22iRkxcYDFSy9FxrSxF/7Oj+f0jd23flpTcU4a0TqKP7ztOk8R+kOtVoSM39LYPZ7kUAeAg=="
+  }
 }
